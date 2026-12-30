@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dr. Beat: the heart of the game. Signing in, the timetable in real time, rehearsals, games and concerts, the
+// exercises that are played live, water and tiredness, the courses, goals, missions and achievements.
+// The Linux, Windows and Android apps all use this same file, and draw its pages the same way.
+// Copyright (C) 2026 Carol and Josh (jhdrummer3).
+//
+// The apps call newGame, start, view, act, key and tick (while view(G).live). They give G.plat:
+//   ready(names) -> are these sounds made?     pos() -> where the tune is now, in seconds, or null
+// Events: { sound, pan, vol }  { say, who, urgent }  { after: sound }  { loop, name, level }  { hush }  { quit }
+//   { track: name or null }  { prep: [sounds to make] }  { pre: [words to get ready], who }  { away: reminders or null }
+"use strict";
+var DB = (function () {
+var VERSION = "1.0.0", NAME = "Dr. Beat", D = DBD, C = DBC, M = DBM, PASS = 0.7;
+var DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+function makeRng(seed) {
+  var a = (seed >>> 0) || 1, r = function () { a = (a + 0x6D2B79F5) >>> 0; var t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  r.pick = function (l) { return l[Math.floor(r() * l.length)]; };
+  r.shuffle = function (l) { l = l.slice(); for (var i = l.length - 1; i > 0; i--) { var j = Math.floor(r() * (i + 1)), x = l[i]; l[i] = l[j]; l[j] = x; } return l; };
+  return r;
+}
+var rng = makeRng((Date.now() & 0x7fffffff) || 7);
+function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+function say(t, who, urgent) { return { say: t, who: who || "narrator", urgent: !!urgent }; }
+function help(t) { return { say: t, who: "help", urgent: true }; }
+function snd(n, pan, vol) { return { sound: n, pan: pan || 0, vol: vol === undefined ? 1 : vol }; }
+function amb(n, l) { return { loop: "amb", name: n || null, level: l || 0.8 }; }
+function dot(s) { return /[.!?:]$/.test(s) ? s : s + "."; }
+function low(s) { return /^(I|[A-Z]{2,}|Dr|Jamie|Ms|Sergeant|State|River|Friday)\b/.test(s) ? s : s.charAt(0).toLowerCase() + s.slice(1); }
+function pct(x) { return Math.round(x * 100) + " percent"; }
+function count(n, one, many) { return n + " " + (n === 1 ? one : many || one + "s"); }
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+function hash(s) { var h = 2166136261; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+function now(G) { return G.plat.now ? G.plat.now() : Date.now(); }
+function dayOf(t) { var d = new Date(t); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+function mondayOf(t) { var d = new Date(t); return dayOf(new Date(d.getFullYear(), d.getMonth(), d.getDate() - (d.getDay() + 6) % 7, 12).getTime()); }
+function plusDays(day, n) { var a = day.split("-"); return new Date(+a[0], +a[1] - 1, +a[2] + n, 12).getTime(); }
+function clock(h, m) { return (h % 12 || 12) + (m ? ":" + pad(m) : "") + (h < 12 ? " A M" : " P M"); }
+function clockOf(t) { var d = new Date(t); return clock(d.getHours(), d.getMinutes()); }
+
+// ---- Players and settings ---------------------------------------------------------------------------------------
+var LEVELS = { easy: "Easy: slower, and only the notes on the beat", normal: "Normal: the real part", hard: "Hard: full speed, and Up and Down follow the tune" }, LENGTHS = { short: "Short, about 5 minutes", normal: "Normal, about 10 to 15 minutes", real: "Real length: up to two hours, like in a real band" };
+var DEFAULTS = { level: "easy", noRush: false, length: "normal", lag: 0.06, remind: false, speech: true, speakMenus: null, voicesOn: true, voiceKind: "piper", voices: {}, phoneVoices: {}, voiceRate: 1, rate: 1, sounds: true, volume: 85, ambience: true, ambVolume: 40, music: true, pictures: true, large: false, contrast: false };
+function fillSettings(s) {
+  s = s && typeof s === "object" ? s : {};
+  for (var k in DEFAULTS) if (!(k in s) || (DEFAULTS[k] !== null && typeof s[k] !== typeof DEFAULTS[k])) s[k] = JSON.parse(JSON.stringify(DEFAULTS[k]));
+  if (!LEVELS[s.level]) s.level = "easy"; if (!LENGTHS[s.length]) s.length = "normal"; if (["piper", "reader", "system"].indexOf(s.voiceKind) < 0) s.voiceKind = "piper";
+  s.lag = clamp(+s.lag || 0, -0.1, 0.45); D.ROLES.forEach(function (r) { if (!s.voices[r.id]) s.voices[r.id] = r.voice; }); return s;
+}
+function newPlayer(name, pin, mi, ji) {
+  var id = "p" + Date.now().toString(36) + Math.floor(rng() * 1e6).toString(36);
+  return { id: id, name: name, pin: pin ? hash(id + pin) : 0, mi: mi, ji: ji, clock: "real", year: 1, week: 0, mon: "", done: {}, unit: {}, read: {}, exam: {}, cnt: {}, ycnt: {}, badges: {}, miss: {}, best: {}, goals: { day: "", list: [], paid: false }, points: 0, total: 0, skill: {}, assign: null, water: 90, energy: 100, jug: 0, slept: "", worn: false, have: {}, run: null, quiz: null, grad: 0, saved: 0 };
+}
+function fixPlayer(p) { var d = newPlayer(p.name || "Player", "", "trumpet", "trumpet"); for (var k in d) if (!(k in p) || (d[k] !== null && typeof p[k] !== typeof d[k])) p[k] = d[k]; if (!M.INST[p.mi] || !M.INST[p.mi].march) p.mi = "trumpet"; if (!M.INST[p.ji] || !M.INST[p.ji].jazz) p.ji = "trumpet"; return p; }
+function newGame(store, plat) {
+  store = store && typeof store === "object" ? store : {}; store.settings = fillSettings(store.settings); store.players = store.players && typeof store.players === "object" ? store.players : {};
+  for (var id in store.players) store.players[id] = fixPlayer(store.players[id]);
+  plat = plat || {}; if (store.settings.speakMenus === null) store.settings.speakMenus = !!plat.speakMenus;
+  return { store: store, S: store.settings, plat: plat, P: null, page: { id: "signin" }, pv: 1, live: null, dirty: false, news: [] };
+}
+function dirty(G) { G.dirty = true; if (G.P) G.P.saved = Date.now(); }
+
+// ---- The timetable, in real time ----------------------------------------------------------------------------------
+// Every event has its real day and time. It opens an hour before. What is missed can always be made up later.
+function yearOf(P) { return Math.min(4, P.year); }
+function events(P) {
+  return D.WEEKS[P.week].ev.map(function (e, i) { var a = e[1].split(":"); return { id: P.year + "." + P.week + "." + i, i: i, d: e[0], h: +a[0], m: +a[1], len: e[2], type: e[3], title: e[4], x: e[5] }; }).filter(function (e) { return P.year <= 4 || (e.type !== "class" && e.type !== "exam"); });
+}
+function startOf(P, e) { var a = P.mon.split("-"); return new Date(+a[0], +a[1] - 1, +a[2] + e.d, e.h, e.m).getTime(); }
+function state(G, e) {
+  var P = G.P, t = now(G), s; if (P.done[e.id]) return "done"; if (P.clock === "pace") return "open";
+  s = startOf(P, e); return t < s - 36e5 ? "later" : t <= s + e.len * 6e4 ? "open" : "past";
+}
+function whenText(G, e) { return DAYS[e.d] + ", " + clock(e.h, e.m); }
+function stateText(G, e) {
+  var P = G.P, s = state(G, e), t = now(G), at0 = startOf(P, e); if (s === "done") return "done, " + pct(P.done[e.id].s); if (P.clock === "pace") return "ready";
+  if (s === "later") { var h = (at0 - 36e5 - t) / 36e5; return "opens " + (dayOf(at0) === dayOf(t) ? "today" : dayOf(at0) === dayOf(t + 864e5) ? "tomorrow" : "on " + DAYS[e.d]) + " at " + clockOf(at0 - 36e5) + (h < 1 ? ", in " + count(Math.max(1, Math.round(h * 60)), "minute") : ""); }
+  return s === "past" ? "missed, make it up any time" : t < at0 ? "open now, begins in " + count(Math.max(1, Math.round((at0 - t) / 6e4)), "minute") : "on now";
+}
+function nextEvent(G) {   // what is on now comes first, then what was missed, then what comes next
+  var l = events(G.P), pick = function (s) { return l.filter(function (e) { return state(G, e) === s; })[0]; };
+  return G.P.clock === "pace" ? pick("open") : pick("open") || pick("past") || pick("later");
+}
+function sleep(G) {   // a new day: rested, and thirsty again
+  var P = G.P, d = P.clock === "pace" ? P.year + "." + P.week + "." + ((nextEvent(G) || {}).d) : dayOf(now(G));
+  if (P.slept === d) return; P.slept = d; P.energy = 100; P.water = Math.max(P.water, 85); dirty(G);
+}
+function week(G) {   // goes to the next week when everything is done
+  var P = G.P, l = events(P); if (!P.mon) { P.mon = mondayOf(now(G)); dirty(G); } if (!l.every(function (e) { return P.done[e.id]; })) return [];
+  var good = l.every(function (e) { return /early|on|pace/.test(P.done[e.id].how); }), ev = good ? tally(G, "goodweek", 1) : [], base = mondayOf(now(G));
+  P.done = {}; P.mon = P.clock === "pace" || P.mon < base ? base : dayOf(plusDays(P.mon, 7)); P.week++;
+  if (P.week < D.WEEKS.length) { dirty(G); G.news.push("That week is finished. Next: " + D.WEEKS[P.week].name + ". " + D.WEEKS[P.week].about + (P.clock === "real" && P.mon > base ? " It begins on Monday." : "")); return ev; }
+  P.week = 0; P.year++; P.ycnt = {}; ev = ev.concat(tally(G, "year", 1)); if (P.year === 5) { P.grad = 1; ev = ev.concat(tally(G, "grad", 1)); } dirty(G); G.party = true; return ev;
+}
+function reminders(G) {
+  var P = G.P; if (!P || !G.S.remind || P.clock !== "real" || !P.mon) return null; var t = now(G), out = [];
+  events(P).forEach(function (e) { if (P.done[e.id]) return; var at0 = startOf(P, e) - (/game|contest|gig|festival|show/.test(e.type) ? 60 : 30) * 6e4; if (at0 > t && at0 < t + 1728e5) out.push({ at: at0, text: e.title + " begins at " + clock(e.h, e.m) + ". " + ({ camp: "Fill your water jug, and bring sunscreen.", march: "Fill your water jug.", dress: "Fill your water jug.", game: "Bring your uniform and your water jug.", contest: "Bring your uniform and your water jug.", show: "Bring your uniform.", gig: "Wear concert black.", festival: "Wear concert black." }[e.type] || "Bring your instrument and a pencil.") }); });
+  return out.length ? out : null;
+}
+
+// ---- Counting: points, goals, missions and achievements --------------------------------------------------------------
+function points(G, n) { G.P.points += n; G.P.total += n; dirty(G); }
+function cheer(G, text) { G.news.push(text); return [snd("badge"), say(text)]; }
+function setGoals(G) {
+  var P = G.P, d = dayOf(now(G)); if (P.goals.day === d) return; var r = makeRng(hash(P.id + d)), l = r.shuffle(D.GOALS).filter(function (g) { return (g[0] !== "assign" || P.assign) && (g[0] !== "lesson" || Object.keys(P.read).length < C.ALL.length); });
+  P.goals = { day: d, list: l.slice(0, 3).map(function (g) { return { id: g[0], n: 0, done: false }; }), paid: false }; dirty(G);
+}
+function goalOf(id) { return D.GOALS.filter(function (g) { return g[0] === id; })[0]; }
+function tally(G, k, n) {
+  var P = G.P, ev = []; if (!P || !n) return ev; P.cnt[k] = (P.cnt[k] || 0) + n; P.ycnt[k] = (P.ycnt[k] || 0) + n; dirty(G); setGoals(G);
+  P.goals.list.forEach(function (g) { var x = goalOf(g.id); if (g.done || x[2] !== k) return; g.n += n; if (g.n >= x[3]) { g.done = true; points(G, x[4]); ev = ev.concat(cheer(G, "Daily goal reached: " + low(x[1]) + ". " + x[4] + " points.")); } });
+  if (!P.goals.paid && P.goals.list.length && P.goals.list.every(function (g) { return g.done; })) { P.goals.paid = true; points(G, 30); ev = ev.concat(cheer(G, "All three daily goals! 30 points more."), tally(G, "goalday", 1)); }
+  (D.MISSIONS[P.year] || []).forEach(function (m) { if (!P.miss[m[0]] && m[2] === k && P.ycnt[k] >= m[3]) { P.miss[m[0]] = 1; points(G, 50); ev = ev.concat(cheer(G, "Mission complete: " + low(m[1]) + ". 50 points.")); } });
+  D.BADGES.forEach(function (b) { if (!P.badges[b[0]] && b[3] === k && P.cnt[k] >= b[4]) { P.badges[b[0]] = dayOf(now(G)); points(G, 25); ev = ev.concat(cheer(G, "Achievement: " + b[1] + "! 25 points.")); } });
+  return ev;
+}
+function takeNews(G) { var n = G.news; G.news = []; return n; }
+
+// ---- Pages ----------------------------------------------------------------------------------------------------------
+function go(G, id, extra) { G.page = Object.assign({ id: id }, extra || {}); G.pv++; G.live = null; return []; }
+function B(label, act, key, main, desc) { if (key && key.length === 1 && label.toUpperCase().indexOf(key.toUpperCase() + ". ") !== 0) label = key.toUpperCase() + ". " + label; return { t: "button", label: label, act: act, key: key || null, main: !!main, desc: desc || null }; }
+function T(s) { return { t: "text", text: s }; }
+function locked(t) { return [snd("bad"), help(t)]; }
+function start(G) { var cur = G.store.current && G.store.players[G.store.current]; if (cur && !cur.pin) { G.P = cur; return home(G, "Welcome back, " + cur.name + "."); } return signin(G); }
+function signin(G, note) { G.P = null; go(G, "signin", { note: note || "" }); return [{ hush: true }, { track: null }, amb("amb_band", 0.8), say((note ? note + " " : "") + "Welcome to Dr. Beat, the band room of Riverbend High. " + (Object.keys(G.store.players).length ? "Choose your name, or sign up somebody new." : "Sign up to get your instrument."))]; }
+function rank(P) { return P.grad ? "Band graduate" : D.RANKS[yearOf(P)]; }
+function body(P) { var w = P.water, e = P.energy; return (w > 70 ? "Not thirsty" : w > 40 ? "A little thirsty" : w > 20 ? "Thirsty" : "Very thirsty") + ", " + (e > 70 ? "wide awake" : e > 40 ? "a bit tired" : e > 20 ? "tired" : "worn out") + ". Jug: " + (P.jug < 5 ? "empty" : P.jug > 95 ? "full" : Math.round(P.jug) + " percent full") + "."; }
+function home(G, note) {
+  var P = G.P, ev; setGoals(G); ev = week(G); if (G.party) { G.party = false; return party(G).concat(ev); }
+  sleep(G); go(G, "home", { note: note || "" }); var n = nextStep(G), l = [{ hush: true }, { track: null }, amb("amb_band", 0.6), say((note ? note + " " : "") + rank(P) + " " + P.name + ". " + (P.clock === "real" ? "It is " + DAYS[(new Date(now(G)).getDay() + 6) % 7] + ", " + clockOf(now(G)) + ". " : "") + "Next for you: " + dot(n.label))];
+  if (G.S.remind) l.push({ away: reminders(G) }); return l.concat(ev);
+}
+function nextStep(G) {
+  var P = G.P; if (P.run) return { label: "go on with " + low(P.run.title), act: "resume" }; if (P.quiz && P.quiz.ev) return { label: "go on with " + low(P.quiz.title), act: "resumequiz" }; if (!P.cnt.fit) return { label: "get your uniform and your instrument", act: "fitting" };
+  var e = nextEvent(G); if (!e) return { label: "the practice room", act: "practice" }; var s = state(G, e);
+  if (s === "later") return P.assign ? { label: "your assignment, " + P.assign.name + ". After that: " + e.title + ", " + stateText(G, e), act: "assign" } : { label: "the practice room. After that: " + e.title + ", " + stateText(G, e), act: "practice" };
+  return { label: e.title + ", " + (P.clock === "pace" ? whenText(G, e) : stateText(G, e)), act: "event:" + e.id };
+}
+function hello(G) {
+  return [say("Welcome to Riverbend High, " + G.P.name + ". I am Dr. Beat. I run this band, in the sun and under the stage lights. In the fall we march. All year, we play jazz. And in between, you will learn why it works.", "drbeat"), say("Sergeant Stone. I teach drill. Your left foot is mine now.", "sergeant"), say("Hello, dear. Ms. Rivers. I have the jazz band. We do not count to four. Well, we do, but we enjoy it.", "rivers"), say("Hi! I'm Jamie, your section leader. First we get your uniform. Press Enter, and follow me!", "jamie")];
+}
+var INSTR = function (k) { return M.list(k).map(function (i) { return [i, M.INST[i].name]; }); };
+function view(G) { var v = view2(G); v.scene = v.scene || scene(G, v); return v; }
+function view2(G) {
+  var p = G.page, P = G.P, items = [], store = G.store.players, back = P ? "home" : "signinpage";
+  switch (p.id) {
+    case "signin":
+      Object.keys(store).forEach(function (id) { var x = store[id]; items.push(B("Sign in as " + x.name + ", " + rank(x).toLowerCase() + (x.pin ? ", with a PIN" : ""), "signin:" + id, null, !items.length)); });
+      items.push(B("Sign up as a new band member", "newplayer", "n", !items.length)); if (items.length > 1) items.push(B("Remove a player", "removeplayers"));
+      items.push(B("Settings", "settings", "s"), B("Help", "help", "h")); if (G.plat.canQuit) items.push(B("Quit", "quit", "q"));
+      return { id: "signin", title: "Dr. Beat: sign in", lines: [p.note, "Marching band and jazz band at Riverbend High, in real time. Your progress is saved on this device under your name."].filter(Boolean), items: items };
+    case "pin": return { id: "pin", title: "Sign in as " + store[p.who].name, lines: [p.note || "Type your PIN, then press Enter."], items: [{ t: "entry", id: "pin", label: "PIN", secret: true, submit: "pinok" }, B("Sign in", "pinok", null, true), B("Back", "signinpage")], back: "signinpage" };
+    case "newplayer": return { id: "newplayer", title: "New band member", lines: [p.note || "You can change your instruments later, in your locker."], items: [{ t: "entry", id: "name", label: "Your name", submit: "create" }, { t: "choose", label: "Your marching instrument", options: INSTR("march"), value: p.mi, act: "newmi" }, { t: "choose", label: "Your jazz instrument", options: INSTR("jazz"), value: p.ji, act: "newji" },
+      { t: "choose", label: "The clock", options: CLOCKS, value: p.clock, act: "newclock" }, { t: "entry", id: "pin", label: "PIN (you may leave it empty)", secret: true, submit: "create" }, B("Join the band", "create", null, true), B("Back", "signinpage")], back: "signinpage" };
+    case "remove": Object.keys(store).forEach(function (id) { items.push(B("Remove " + store[id].name, "askremove:" + id)); }); return { id: "remove", title: "Remove a player", lines: ["Everything that player has done will be deleted."], items: items.concat([B("Back", "signinpage", null, true)]), back: "signinpage" };
+    case "askremove": { var y = store[p.who]; return { id: "askremove", title: "Remove " + y.name + "?", lines: ["This cannot be undone."].concat(p.note ? [p.note] : []), items: (y.pin ? [{ t: "entry", id: "pin", label: "PIN of " + y.name, secret: true, submit: "doremove" }] : []).concat([B("No, keep " + y.name, "removeplayers", null, true), B("Yes, remove " + y.name, "doremove")]), back: "removeplayers" }; }
+    case "home": return homeView(G);
+    case "week": return { id: "week", title: "Year " + P.year + ", week " + (P.week + 1) + ": " + D.WEEKS[P.week].name, lines: [D.WEEKS[P.week].about, P.clock === "real" ? "The clock is real. It is " + DAYS[(new Date(now(G)).getDay() + 6) % 7] + ", " + clockOf(now(G)) + "." + (P.mon > mondayOf(now(G)) ? " This week begins on Monday, " + dateText(P.mon) + "." : "") : "You go at your own pace: every event waits for you."], items: events(P).map(function (e, i) { return B(whenText(G, e) + ": " + e.title + ", " + stateText(G, e), "event:" + e.id, null, !i); }).concat([B("Back", "home", "b")]), back: "home" };
+    case "goals": return goalsView(G);
+    case "practice": return practiceView(G);
+    case "song": return songView(G);
+    case "courses": return coursesView(G);
+    case "unit": { var u = C.BY[p.unit], sc = P.unit[u.id]; return { id: "unit" + u.id, title: u.name, lines: [sc >= PASS ? "Passed, with " + pct(sc) + "." : "Lessons first, and then a quiz. You need 70 percent."], items: [B("1. Lessons: " + u.learn.length, "learn:" + u.id, "1", !P.read[u.id]), B("2. Quiz: " + u.quiz.length + " questions" + (sc !== undefined ? ", best " + pct(sc) : ""), "quiz:" + u.id, "2", !!P.read[u.id]), B("Back", "courses", "b")], back: "courses" }; }
+    case "lesson": { var c = C.BY[p.unit], l = c.learn[p.step], last = p.step === c.learn.length - 1; return { id: "lesson" + c.id + p.step, title: c.name + ", lesson " + (p.step + 1) + " of " + c.learn.length + ": " + l[0], lines: [], items: [T(l[1]), B(last ? "N. On to the quiz" : "N. Next lesson", last ? "quiz:" + c.id : "nextlesson", "n", true, G.S.voicesOn ? null : l[1]), B(l[2] ? "R. Hear it again" : "R. Read it again", "again", "r")].concat(p.step ? [B("P. Lesson before", "before", "p")] : [], [B("Leave the lesson", p.ev ? "home" : "unit:" + c.id, "b")]), back: p.ev ? "home" : "unit:" + c.id }; }
+    case "quiz": return quizView(G);
+    case "result": return { id: "result", title: p.title, lines: p.lines.concat(p.news || []), items: [p.next, p.missed ? B("M. Read what you missed", "review", "m", !p.next) : null, p.again ? B("A. Do it again", p.again, "a", !p.next && !p.missed) : null, B("Back", p.back || "home", "b", !p.next && !p.missed && !p.again)].filter(Boolean), back: p.back || "home" };
+    case "review": return { id: "review", title: "What you missed", lines: [], items: (G.missed || []).map(function (m) { return T(m.q + " The answer: " + dot(m.a) + (m.why ? " " + m.why : "")); }).concat([B("Back", "unreview", "b", true)]), back: "unreview" };
+    case "live": return liveView(G);
+    case "session": return sessionView(G);
+    case "dress": return dressView(G);
+    case "pack": return packView(G);
+    case "locker": return lockerView(G);
+    case "booth": return { id: "booth", title: "The band booth", lines: ["You have " + count(P.points, "point") + " to spend."].concat(p.note ? [p.note] : []), items: D.STORE.map(function (s, i) { return B((i + 1) + ". " + s[1] + ", " + s[2] + " points" + (P.have[s[0]] ? ", yours" : "") + ". " + s[3], "buy:" + s[0], String(i + 1), !i); }).concat([B("Back", "locker", "b")]), back: "locker" };
+    case "record": return recordView(G);
+    case "badges": return { id: "badges", title: "Achievements: " + Object.keys(P.badges).length + " of " + D.BADGES.length, lines: [], items: D.BADGES.map(function (b) { return T((P.badges[b[0]] ? "Earned: " : "Not yet: ") + b[1] + ". To earn it, " + b[2] + (P.badges[b[0]] || b[4] < 2 ? "" : ". You have " + (P.cnt[b[3]] || 0) + " of " + b[4]) + "."); }).concat([B("Back", "record", "b", true)]), back: "record" };
+    case "party": return { id: "party", title: p.title, lines: p.lines.concat(p.news), items: [B("N. Go on", "home", "n", true)], back: "home" };
+    case "sounds": return { id: "sounds", title: "What the sounds mean", lines: ["Press one to hear it."], items: DBS.GUIDE.map(function (s, i) { return B(s[1].charAt(0).toUpperCase() + s[1].slice(1), "hear:" + s[0], null, !i); }).concat([B("Back", "help", "b")]), back: "help" };
+    case "settings": return settingsView(G);
+    case "help": return { id: "help", title: "Help", lines: [], items: [B("L. What the sounds mean", "sounds", "l", true)].concat(helpLines().map(T), [B("Back", back, "b")]), back: back };
+  }
+  return { id: "none", title: NAME, lines: [], items: [B("Home", back, null, true)] };
+}
+var CLOCKS = [["real", "Real time: rehearsals and games begin at their real day and hour"], ["pace", "My own pace: the next thing always waits for me"]];
+function dateText(d) { var a = d.split("-"); return MONTHS[+a[1] - 1] + " " + +a[2]; }
+function goalsLine(P) { var n = P.goals.list.filter(function (g) { return g.done; }).length; return n + " of " + P.goals.list.length + " done"; }
+function homeView(G) {
+  var P = G.P, n = nextStep(G), lines = []; if (G.page.note) lines.push(G.page.note);
+  lines.push(rank(P) + " " + P.name + ", " + (P.grad ? "back with the alumni" : D.YEARS[yearOf(P)].toLowerCase()) + ". " + M.INST[P.mi].name + ", and " + D.CHAIRS[yearOf(P)] + ", " + M.INST[P.ji].name.toLowerCase() + ". " + count(P.points, "point") + ".");
+  lines.push((P.clock === "real" ? DAYS[(new Date(now(G)).getDay() + 6) % 7] + ", " + clockOf(now(G)) + ". " : "") + body(P)); if (!G.page.news) G.page.news = takeNews(G); lines = lines.concat(G.page.news);
+  return { id: "home", title: "The band room", lines: lines, items: [B("N. Next: " + n.label, n.act, "n", true), B("1. The week: " + D.WEEKS[P.week].name + ", " + Object.keys(P.done).length + " of " + events(P).length + " done", "week", "1"), B("2. Daily goals, " + goalsLine(P) + ", and missions", "goals", "2"), B("3. Practice room" + (P.assign ? ". You have an assignment" : ""), "practice", "3"),
+    B("4. Courses: music theory, marching band and jazz, " + Object.keys(P.unit).filter(function (u) { return P.unit[u] >= PASS; }).length + " of " + C.ALL.length + " units passed", "courses", "4"), B("5. Your locker: water jug, uniform and the band booth", "locker", "5"), B("6. Your record and achievements", "record", "6"), B("J. Talk to Jamie", "jamie", "j"), B("V. Save now", "save", "v"), B("S. Settings", "settings", "s"), B("H. Help", "help", "h"), B("O. Sign out", "signout", "o")].concat(G.plat.canQuit ? [B("Q. Save and quit", "quit", "q")] : []) };
+}
+function goalsView(G) {
+  var P = G.P, ms = D.MISSIONS[P.year] || []; return { id: "goals", title: "Goals and missions", lines: ["The goals are new every day. The missions belong to this year of your career."], items: P.goals.list.map(function (g) { var x = goalOf(g.id); return T("Today: " + x[1] + ". " + (g.done ? "Done." : Math.min(g.n, x[3]) + " of " + x[3] + ". " + x[4] + " points.")); }).concat(ms.map(function (m) { return T("Mission: " + m[1] + ". " + (P.miss[m[0]] ? "Done." : Math.min(P.ycnt[m[2]] || 0, m[3]) + " of " + m[3] + ".")); }), P.grad ? [T("You finished every year. Play on with the alumni band as long as you like.")] : [], P.assign ? [B("A. Your assignment: " + P.assign.name, "assign", "a", true)] : [], [B("Back", "home", "b", !P.assign)]), back: "home" };
+}
+function recordView(G) {
+  var P = G.P, c = P.cnt, l = [rank(P) + " " + P.name + ". " + (P.grad ? "Graduated." : D.YEARS[yearOf(P)] + ", week " + (P.week + 1) + " of 4."), count(P.total, "point") + " earned, " + P.points + " to spend.", (c.reh || 0) + " rehearsals, " + (c.game || 0) + " football games, " + (c.contest || 0) + " contests, " + (c.gig || 0) + " jazz concerts.", (c.step || 0) + " steps on the beat, " + (c.hit || 0) + " right notes, " + (c.dot || 0) + " dots, " + (c.solo || 0) + " solos.", "Early " + (c.early || 0) + " times, late " + (c.late || 0) + " times, made up " + (c.makeup || 0) + ".", "Water: " + (c.drink || 0) + " drinks, and the jug filled " + (c.fill || 0) + " times.", "Superior ratings: " + (c.superior || 0) + "."], k = Object.keys(P.skill);
+  if (k.length) l.push("How your directors see you: " + k.map(function (s) { return SKILL[s] + " " + pct(P.skill[s]); }).join(", ") + ".");
+  return { id: "record", title: "Your record", lines: [], items: l.map(T).concat([B("A. Achievements, " + Object.keys(P.badges).length + " of " + D.BADGES.length, "badges", "a", true), B("Back", "home", "b")]), back: "home" };
+}
+function lockerView(G) {
+  var P = G.P, have = D.STORE.filter(function (s) { return P.have[s[0]]; }); return { id: "locker", title: "Your locker", lines: [body(P), P.worn ? "Your uniform lies on the floor, in a heap. Somebody should hang it up." : "Your uniform hangs on its hanger, number " + (100 + hash(P.id) % 800) + "."].concat(G.page.note ? [G.page.note] : []),
+    items: [B("F. Fill the water jug", "fill", "f", P.jug < 60)].concat(P.jug >= 5 ? [B("D. Drink", "drink", "d")] : [], P.worn ? [B("U. Hang up your uniform", "hang", "u", P.jug >= 60)] : [], [{ t: "choose", label: "Your marching instrument", options: INSTR("march"), value: P.mi, act: "mi" }, { t: "choose", label: "Your jazz instrument", options: INSTR("jazz"), value: P.ji, act: "ji" }, B("C. The band booth, you have " + count(P.points, "point"), "booth", "c", P.jug >= 60 && !P.worn)], have.map(function (s) { return T("Yours: " + low(s[1]) + ". " + s[3]); }), [B("Back", "home", "b")]), back: "home" };
+}
+
+// ---- The exercises that are played live -------------------------------------------------------------------------------
+var SKILL = { play: "notes", beat: "marching in time", drill: "drill", react: "commands", tune: "tuning", improv: "solos", breath: "breathing" };
+var KEYWORD = { up: "Up arrow", down: "Down arrow", left: "Left arrow", right: "Right arrow", space: "Space" };
+function isJazz(d) { return !!(d.song && M.song(d.song).jazz) || !!d.jazz; }
+function whoFor(d) { return d.who || (d.k === "react" ? D.REACT[d.set].who : isJazz(d) || d.k === "improv" ? "rivers" : d.k === "beat" || d.k === "drill" ? "sergeant" : "drbeat"); }
+function insFor(G, d) { return isJazz(d) || d.k === "improv" ? G.P.ji : G.P.mi; }
+function speed(G, d) { var s = G.S.level === "easy" ? 0.82 : 1; if (d.learn) s *= G.S.level === "hard" ? 0.9 : 0.85; if (d.slow) s *= 0.8; return s; }
+function moves(song, year) { var r = makeRng(hash(song + year)), n = M.barsOf(song) / 2, l = [], last = ""; for (var i = 0; i < n; i++) { var o = ["up", "down", "left", "right", "space"].filter(function (x) { return x !== last && !(i === 0 && x === "space"); }); last = i === 0 ? "up" : r.pick(o); l.push(last); } return l; }
+function startLive(G, d, ret) {
+  var S = G.S, lv = S.level, L = { k: d.k, d: d, ret: ret, who: whoFor(d), phase: "intro", t: 0, bt: 0, last: "", free: S.noRush, lv: lv, prep: [], track: null, score: 0 }, ins = insFor(G, d), P = G.P, weak = P.energy < 20 || P.water < 25 ? 0.82 : 1, base = lv === "easy" ? 0.2 : lv === "normal" ? 0.14 : 0.1, song, i;
+  L.win = base * weak; L.weak = weak < 1;
+  if (d.k === "play") {
+    song = M.song(d.song); var easy = lv === "easy" || S.noRush, name = M.take({ song: d.song, from: d.from, to: d.to, mode: d.learn ? "E" : "P", ins: ins, bpm: song.tempo * speed(G, d), easy: easy, guide: lv !== "hard" });
+    var pl = M.plan(name); L.track = name; L.plan = pl; L.notes = pl.notes; L.n = pl.notes.length; L.hits = 0; L.extra = 0; L.err = 0; L.errs = 0; L.i = 0; var gap = 9; for (i = 1; i < L.n; i++) gap = Math.min(gap, pl.notes[i].t - pl.notes[i - 1].t); L.win = Math.min(L.win, gap * 0.48);
+    L.notes.forEach(function (x, q) { x.name = "N~" + ins + "~" + (M.INST[ins].drum ? 60 : (x.ms || [x.m]).join(".")) + "~" + Math.round(clamp(x.d, 0.15, 3) * 10) * 100; if (L.prep.indexOf(x.name) < 0) L.prep.push(x.name); x.key = !q || x.k !== L.notes[q - 1].k || x.m === L.notes[q - 1].m ? "space" : x.m > L.notes[q - 1].m ? "up" : "down"; }); L.contour = lv === "hard" && !M.INST[ins].drum;
+  } else if (d.k === "beat") { song = M.song(d.song); L.track = M.take({ song: d.song, mode: "L", ins: ins, bpm: song.tempo * (lv === "easy" ? 0.9 : 1) }); L.plan = M.plan(L.track); L.notes = []; for (i = 0; i < Math.min(d.n || 64, song.bars * song.beats); i++) L.notes.push({ t: (L.plan.count + i) * L.plan.beat, key: i % 2 ? "right" : "left" }); L.n = L.notes.length; L.hits = 0; L.extra = 0; L.err = 0; L.errs = 0; L.i = 0; L.win = Math.min(L.win * 1.15, L.plan.beat * 0.42); }
+  else if (d.k === "drill") { song = M.song(d.song); L.track = M.take({ song: d.song, mode: "L", ins: ins, bpm: song.tempo * (lv === "easy" ? 0.85 : 1) }); L.plan = M.plan(L.track); L.mv = moves(d.song, yearOf(P)); L.n = L.mv.length; L.i = 0; L.pts = 0; L.dots = 0; L.got = false; L.voice = d.call && lv !== "hard"; L.tone = d.call || lv !== "hard"; L.told = -1; L.cued = -1; L.win *= 1.4; }
+  else if (d.k === "react") { var set = D.REACT[d.set], q = []; while (q.length < d.n) q = q.concat(rng.shuffle(set.cues)); L.q = q.slice(0, d.n); L.n = d.n; L.set = set; L.i = -1; L.good = 0; L.limit = L.free || lv === "easy" ? 0 : lv === "hard" ? 2 : 4; if (set.game) { L.fight = M.take({ song: "fight", from: 0, to: 4, mode: "L", ins: ins, bpm: 150 }); L.prep.push(L.fight); L.us = d.us || 0; L.them = d.them || 0; } }
+  else if (d.k === "tune") { var I = M.INST[ins]; L.m = I.s ? M.fit([{ t: 0, d: 1, m: 70 }], I)[0].m : 58; L.i = 0; L.n = d.n || 3; L.pts = 0; L.ins = ins; for (i = -50; i <= 50; i += 5) L.prep.push("U~" + ins + "~" + L.m + "~" + i); newPitch(L); }
+  else if (d.k === "improv") { L.ins = ins; L.track = M.take({ song: "blues", mode: "S", ins: ins, bpm: 132 * speed(G, d), rep: d.rep || 1 }); L.plan = M.plan(L.track); var J = M.INST[ins]; L.drums = J.drum ? ["snare", "kick", "hat", "hatopen", "ride", "crash", "tenhi"] : null; var b0 = J.s ? M.fit([{ t: 0, d: 1, m: 58 }, { t: 1, d: 1, m: 70 }], J)[0].m : 58; L.deg = [0, 3, 5, 6, 7, 10, 12].map(function (x) { return b0 + x; }); L.names = L.drums ? L.drums.map(function (x) { return "D~" + x; }) : L.deg.map(function (m) { return "N~" + ins + "~" + m + "~400"; }); L.prep = L.names.slice(); L.at = 0; L.log = []; L.free = false; }
+  else if (d.k === "breath") { L.track = "R~4.4.4.8.4.8.4.12~72"; L.notes = []; var bt = 4; [4, 4, 4, 8, 4, 8, 4, 12].forEach(function (x, z) { L.notes.push({ t: bt * 60 / 72, key: "space", word: z % 2 ? "Out for " + x : "In for " + x }); bt += x; }); L.end = bt * 60 / 72; L.n = 8; L.hits = 0; L.extra = 0; L.err = 0; L.errs = 0; L.i = 0; L.win = 0.4; }
+  else if (d.k === "fill") { L.lvl = P.jug / 100; L.beep = 0; for (i = 0; i <= 21; i++) L.prep.push("G~" + i); L.phase = "go"; }
+  else if (d.k === "rest") { L.phase = "go"; L.n = 20; }
+  else if (d.k === "listen") { L.track = M.take({ song: d.song, mode: "L", ins: ins }); L.plan = M.plan(L.track); }
+  else if (d.k === "lag") { L.track = "K~20~100"; L.notes = []; for (i = 4; i < 20; i++) L.notes.push({ t: i * 0.6, key: "space" }); L.end = 12.2; L.n = 16; L.hits = 0; L.err = []; L.i = 0; L.free = false; L.win = 0.3; }
+  if (L.free) L.track = d.k === "listen" ? L.track : null; if (L.track) L.prep.push(L.track);
+  go(G, "live"); G.live = L; var ev = [{ hush: true }, { track: null }, amb(null)]; if (L.prep.length) ev.push({ prep: L.prep }); if (L.voice) ev.push({ pre: ["up", "down", "left", "right", "space"].map(nextWord), who: L.who });
+  if (d.k === "fill") return ev.concat([snd("tap")], L.lvl > 0.9 ? [help("The jug is almost full already.")] : [help("The water runs. The sound climbs as the jug gets full. Press Space just before the top.")]);
+  if (d.k === "rest") return ev.concat([amb("amb_field", 0.6), snd("tired"), help("You sit in the shade for 20 seconds. Space gets you up sooner.")]);
+  return ev.concat(d.k === "react" && L.set.game ? [amb("amb_stadium", 0.8)] : [], [say(dot(d.name) + " " + instr(G, L), L.who)]);
+}
+function nextWord(k) { return { up: "Next, forward.", down: "Next, backward.", left: "Next, slide left.", right: "Next, slide right.", space: "Next, mark time." }[k]; }
+function instr(G, L) {
+  var d = L.d, s = d.song ? M.song(d.song) : null, tail = L.weak ? " You are tired and dry, so this will be harder than it should." : "";
+  switch (d.k) {
+    case "play": return (L.free ? "No rush is on. Press Space for each note, at your own speed. " + count(L.n, "note") + "." : (d.learn ? "First " + (whoFor(d) === "rivers" ? "I play" : "Jamie plays") + " a phrase of your part. Two rim clicks, and then it is your turn, the same rhythm." : "This is the run-through. " + (s.beats * (s.tempo * speed(G, d) > 150 ? 2 : 1)) + " clicks, and we go. Play your part with the band.") + " Press Space for each note." + (L.contour ? " When the tune goes up, press Up. When it goes down, press Down. Space for the same note." : "")) + tail;
+    case "beat": return "March to " + s.name + ". Left arrow for the left foot, Right arrow for the right foot, one step on each beat." + (L.free ? " No rush, go at your own speed." : " Four clicks, and step off with the left.") + tail;
+    case "drill": return "Each move takes eight counts. Up is forward, Down is backward, Left and Right are slides, Space is mark time. Press the key exactly when a new move begins, on count one. " + (d.call ? "I call each move ahead of time." : "In the show, nobody calls. " + (L.tone ? "But listen: a small tone tells you what is next." : "You know it by heart.")) + " The moves: " + L.mv.map(function (m) { return D.WORD[m]; }).join(", ") + "." + tail;
+    case "react": return (L.set.game ? "The game is on. Listen to what happens, and give the crowd the right thing. " : "Listen, and move. ") + keysText(L.set);
+    case "tune": return "You hear two notes together: mine, and yours. When they fight, you hear them shake. Press Up to go higher and Down to go lower, until the shaking stops. Then press Space. " + count(L.n, "time") + ".";
+    case "improv": return "The blues in B flat, " + (d.rep > 1 ? "two choruses" : "one chorus") + ". " + (L.drums ? "Keys 1 to 7 are snare, kick, hi-hat, open hi-hat, ride, crash and tom." : "Keys 1 to 7 are the blues scale, from low to high. Up and Down go to the next note, and Space plays the same one again.") + " Leave some silence. Make it swing. Say something.";
+    case "breath": return "Breathe with your whole body. Press Space each time the breath turns: in for 4, out for 4, in for 4, out for 8, in for 4, out for 8, in for 4, out for 12." + (L.free ? "" : " Four clicks first.");
+    case "listen": return s.about.charAt(0).toUpperCase() + s.about.slice(1) + ".";
+    case "lag": return "This makes the game fit your keyboard and your headphones. You hear 20 clicks. After the first four, press Space together with every click.";
+  } return "";
+}
+function keysText(set) { return Object.keys(set.keys).map(function (k) { return KEYWORD[k] + ": " + dot(low(set.keys[k])); }).join(" "); }
+function newPitch(L) { L.c = (rng() < 0.5 ? -1 : 1) * 5 * (3 + Math.floor(rng() * 6)); L.wait = 0.1; }
+function tick(G, dt, busy) {
+  var L = G.live, P = G.P, ev = []; if (!L) return []; L.t += dt;
+  if (L.phase === "intro") {
+    if (busy || L.t < 0.6) return []; if (G.plat.ready && L.prep.length && !G.plat.ready(L.prep)) { if (L.t < 40) return L.t > 8 && !L.slow ? (L.slow = true, [help("One moment. The band is still tuning.")]) : []; }
+    L.phase = "go"; L.t = 0; L.bt = 0; if (L.track) ev.push({ track: L.track }); if (L.k === "react") return ev.concat(nextCue(G, L)); if (L.k === "drill" && L.free) return freeMove(G, L, []); if (L.k === "breath" && L.free) L.last = "Press Space for each breath"; return ev;
+  }
+  if (L.d.out && !L.free) P.water = Math.max(0, P.water - dt * 0.08 * (P.run ? P.run.hot : 1));
+  if (L.track) {   // the time in the tune: from the sound itself, when the app can tell
+    var pos = G.plat.pos && G.S.sounds ? G.plat.pos() : null; if (pos === null || pos === undefined) { if (!(G.plat.pos && G.S.sounds) || L.synced || L.t > 1.5) L.bt += dt; } else { L.synced = true; L.bt += dt; var e = pos - L.bt; L.bt = Math.abs(e) > 0.12 ? pos : L.bt + e * 0.15; }
+  }
+  return { play: notesTick, beat: notesTick, breath: notesTick, lag: notesTick, drill: drillTick, react: reactTick, tune: tuneTick, improv: improvTick, fill: fillTick, rest: restTick, listen: listenTick }[L.k](G, L, dt, busy);
+}
+function heardAt(G, L) { return L.bt - G.S.lag; }
+function notesTick(G, L) {
+  if (L.free) return []; var t = heardAt(G, L), ev = []; while (L.i < L.n && t > L.notes[L.i].t + L.win) L.i++;
+  if (L.plan && L.k === "play") { var b = L.bt / L.plan.beat, you = L.plan.sec.filter(function (x) { return x.at <= b + 0.5; }).pop(), w = b < L.plan.count - 0.5 ? "Count in" : you && you.you ? "Your turn" : "Listen"; if (w !== L.turn) { L.turn = w; ev.push({ status: w }); } }
+  if (L.k === "breath") { var x = L.notes[L.i]; L.last = x ? x.word : ""; }
+  var end = L.end || (L.plan.beats * L.plan.beat); if (L.k === "beat") end = L.notes[L.n - 1].t + 0.7; if (L.bt > end + 0.35) return ev.concat(notesDone(G, L)); return ev;
+}
+function notesKey(G, L, k) {
+  if (["up", "down", "left", "right", "space"].indexOf(k) < 0) return []; if (L.k === "beat" && k !== "left" && k !== "right") return []; var side = k === "left" ? -0.6 : k === "right" ? 0.6 : 0, noise = L.k === "beat" ? [snd("step", side, 0.8)] : L.k === "play" ? null : [snd("tick", 0, 0.3)];
+  if (L.free) { var f = L.notes[L.i], right = L.k !== "beat" || k === f.key; if (!right) { L.extra++; return [snd("miss")]; } L.hits++; L.i++; var one = noise || [snd(f.name)]; if (L.k === "breath") one = [{ status: f.word }, help(f.word)]; return L.i >= L.n ? one.concat(notesDone(G, L)) : one; }
+  var t = heardAt(G, L), best = null, i; 
+  for (i = Math.max(0, L.i - 1); i < L.n && L.notes[i].t < t + 1; i++) if (!L.notes[i].got && (!best || Math.abs(L.notes[i].t - t) < Math.abs(best.t - t))) best = L.notes[i];
+  if (L.k === "play" && !(best && Math.abs(best.t - t) <= L.win)) { var b = t / L.plan.beat + 0.6, sec = L.plan.sec.filter(function (x) { return x.at <= b; }).pop(); if (!sec || !sec.you) return []; }   // not your turn
+  if (L.k === "lag") { if (best && Math.abs(L.bt - best.t) < 0.29) { best.got = true; L.hits++; L.err.push(L.bt - best.t); } return []; }
+  var ok = best && Math.abs(best.t - t) <= L.win && (L.k !== "beat" || best.key === k) && (!L.contour || best.key === k || best.key === "space");
+  if (best && Math.abs(best.t - t) < L.win * 2.2) { L.err += t - best.t; L.errs++; } if (ok) { best.got = true; L.hits++; return noise || [snd(best.name)]; }
+  L.extra++; return L.k === "play" ? [snd("miss", 0, 0.7)] : noise;
+}
+function timing(L) { var a = L.errs ? L.err / L.errs : 0; return L.free || L.errs < 4 || Math.abs(a) < 0.035 ? "" : a < 0 ? "You rush: you are a little ahead of the beat. Breathe, and wait for it. " : "You drag: you are a little behind the beat. Think of the next one before it comes. "; }
+function notesDone(G, L) {
+  if (L.k === "lag") { L.err.sort(function (a, b) { return a - b; }); var mid = L.err[Math.floor(L.err.length / 2)]; if (L.err.length < 8) return liveDone(G, L, 0, "I heard only " + count(L.err.length, "press", "presses") + " near the clicks. Nothing was changed. Try it again."); G.S.lag = clamp(mid, -0.1, 0.45); G.dirty = true; return liveDone(G, L, 1, "Done. Your presses come " + Math.abs(Math.round(mid * 1000)) + " milliseconds " + (mid < 0 ? "before" : "after") + " the clicks, and the game now allows for that."); }
+  var s = clamp((L.hits - Math.max(0, L.extra - L.n * 0.08) * 0.5) / L.n, 0, 1), word = L.k === "beat" ? "steps" : L.k === "breath" ? "breaths" : "notes", t = L.hits + " of " + L.n + " " + word + ". " + timing(L); if (L.extra > L.n * 0.2 && !L.free) t += "There were " + L.extra + " extra " + (L.k === "beat" ? "steps" : "notes") + ". Leave them out. ";
+  return liveDone(G, L, s, t);
+}
+function drillTick(G, L) {
+  if (L.free) return []; var ev = [], b = L.bt / L.plan.beat - L.plan.count, now8 = Math.floor(b / 8), t = heardAt(G, L);
+  if (L.voice && now8 + 1 < L.n && b >= -2 && L.told < Math.max(0, now8 + 1)) { var a = L.told < 0 ? 0 : now8 + 1; L.told = a; if (a > 0) ev.push(say(nextWord(L.mv[a]), L.who, true)); }
+  if (L.tone && b >= -4) { var c = Math.floor((b + 4) / 8); if (c > L.cued && c < L.n) { L.cued = c; ev.push(snd("cue_" + L.mv[c], 0, 0.8), { status: "Next: " + D.WORD[L.mv[c]] }); } }
+  while (L.i < L.n && t > (L.plan.count + L.i * 8 + 1) * L.plan.beat + 0.1) { if (!L.got) { L.last = "Missed: " + D.WORD[L.mv[L.i]]; L.miss = (L.miss || 0) + 1; } L.i++; L.got = false; }
+  if (L.i >= L.n && L.bt > (L.plan.count + L.n * 8 - 6) * L.plan.beat) return ev.concat(liveDone(G, L, L.pts / L.n, L.dots + " of " + L.n + " dots. " + (L.miss ? "You missed " + count(L.miss, "move") + ". " : "") + (L.lateN > 1 ? "You start moves late. Think of the next move on count six. " : L.earlyN > 1 ? "You leave too early. Finish all eight counts. " : ""))); return ev;
+}
+function freeMove(G, L, ev) { if (L.i >= L.n) return ev.concat(liveDone(G, L, L.pts / L.n, L.dots + " of " + L.n + " moves right. ")); L.last = "Next: " + D.WORD[L.mv[L.i]]; return ev.concat(snd("cue_" + L.mv[L.i]), L.d.call ? [say(nextWord(L.mv[L.i]), L.who, true)] : []); }
+function drillKey(G, L, k) {
+  if (!D.WORD[k]) return []; var foot = snd("step", k === "left" ? -0.8 : k === "right" ? 0.8 : 0);
+  if (L.free) { var good = k === L.mv[L.i]; if (good) { L.pts++; L.dots++; } L.i++; return freeMove(G, L, good ? [foot] : [snd("bad", 0, 0.6)]); }
+  var t = heardAt(G, L), i = L.i, at0, off; if (L.got && i + 1 < L.n && t > (L.plan.count + i * 8 + 5) * L.plan.beat) i++; if (i >= L.n) return []; at0 = (L.plan.count + i * 8) * L.plan.beat; off = t - at0;
+  if (Math.abs(off) > L.plan.beat * 1.1) return [snd("miss", 0, 0.6)]; if (L.got && i === L.i) return []; if (i > L.i) L.i = i; L.got = true;
+  if (k !== L.mv[i]) { L.last = "That was " + D.WORD[k] + ". The move is " + D.WORD[L.mv[i]]; return [snd("bad", 0, 0.6), { status: L.last }]; }
+  if (Math.abs(off) <= L.win) { L.pts++; L.dots++; L.last = "On the dot: " + D.WORD[k]; } else { L.pts += 0.5; L.last = off < 0 ? "Right move, a little early" : "Right move, a little late"; if (off < 0) L.earlyN = (L.earlyN || 0) + 1; else L.lateN = (L.lateN || 0) + 1; } return [foot, { status: L.last }];
+}
+function nextCue(G, L) {
+  L.i++; L.cueT = 0; L.wait = 0; if (L.i >= L.n) { if (L.set.game && G.P.run) { G.P.run.us = L.us; G.P.run.them = L.them; } return liveDone(G, L, L.good / L.n, L.good + " of " + L.n + " right. " + (L.set.game ? "The score: Riverbend " + L.us + ", the other team " + L.them + ". " : "")); }
+  var c = L.q[L.i], ev = []; L.last = c[1]; if (L.set.game) { if (c[0] === "up") L.us += /Field goal/.test(c[1]) ? 3 : 7; if (L.i % 5 === 3 && rng() < 0.6) { L.them += rng() < 0.7 ? 7 : 3; ev.push(say("The other team scores. It is " + L.us + " to " + L.them + ".", "narrator", true)); } if (c[2]) ev.push(snd(c[2], 0, 0.7)); } return ev.concat([say(c[1], L.who, true)]);
+}
+function reactTick(G, L, dt, busy) { if (L.wait) { L.wait = Math.max(0.01, L.wait - dt); return L.wait <= 0.011 && !busy ? nextCue(G, L) : []; } if (busy) return []; L.cueT += dt; return L.limit && L.cueT > L.limit ? wrongCue(L, "Too slow. ") : []; }
+function wrongCue(L, t) { var c = L.q[L.i]; L.wait = 0.4; L.last = t + L.set.keys[c[0]] + ": " + KEYWORD[c[0]] + "."; return [snd("bad", 0, 0.7), say(L.last, L.who, true)]; }
+function reactKey(G, L, k) {
+  if (L.phase === "intro" || L.wait || !L.set.keys[k]) return []; var c = L.q[L.i]; if (k !== c[0]) return [{ hush: true }].concat(wrongCue(L, "No. ")); L.good++; L.wait = 0.5; L.last = "Yes: " + low(L.set.keys[k]);
+  if (!L.set.game) return [{ hush: true }, snd(k === "space" ? "w_snap" : "step", k === "left" ? -0.6 : k === "right" ? 0.6 : 0)]; if (k === "up") { L.wait = 7.5; return [{ hush: true }, snd(L.fight)].concat(tally(G, "td", 1)); } if (k === "right") { L.wait = 3; return [{ hush: true }, snd("charge")]; } if (k === "left") { L.wait = 3.8; return [{ hush: true }, snd("defense")]; } return [{ hush: true }, snd(k === "space" ? "applause" : "good", 0, 0.6)];
+}
+function tuneTick(G, L, dt) { L.wait -= dt; if (L.wait > 0) return []; L.wait = 2; return [snd("U~" + L.ins + "~" + L.m + "~" + L.c)]; }
+function tuneKey(G, L, k) {
+  if (k === "up" || k === "down") { L.c = clamp(L.c + (k === "up" ? 5 : -5), -50, 50); L.wait = Math.min(L.wait, 0.25); return [snd("click", 0, 0.5)]; } if (k !== "space") return []; var a = Math.abs(L.c), s = a < 3 ? 1 : a <= 5 ? 0.75 : a <= 10 ? 0.4 : 0, ev = s === 1 ? tally(G, "intune", 1) : [];
+  L.last = a < 3 ? "In tune!" : a + " cents too " + (L.c > 0 ? "high" : "low") + "."; L.pts += s; L.i++; if (L.i >= L.n) return ev.concat(tally(G, "tune", 1), liveDone(G, L, L.pts / L.n, L.last + " ")); newPitch(L); L.wait = 1.8; return [snd(s === 1 ? "good" : "miss"), say(L.last + " Once more.", L.who, true)].concat(ev);
+}
+function improvTick(G, L) { if (L.bt > L.plan.beats * L.plan.beat + 0.3) return improvDone(G, L); return []; }
+function improvKey(G, L, k) {
+  if (L.phase === "intro") return []; var n = +k; if (n >= 1 && n <= 7) L.at = n - 1; else if (k === "up" || k === "right") L.at = Math.min(6, L.at + 1); else if (k === "down" || k === "left") L.at = Math.max(0, L.at - 1); else if (k !== "space") return [];
+  L.log.push([heardAt(G, L) / L.plan.beat - L.plan.count, L.at]); return [snd(L.names[L.at])];
+}
+// How a solo is heard: does it swing, does it breathe, does it move, and does it land?
+function improvDone(G, L) {
+  var g = L.log.filter(function (x) { return x[0] > -0.3; }), n = g.length, beats = L.plan.beats - L.plan.count, on = 0, seen = {}, gaps = 0, last = 0, ev = tally(G, "solo", 1), i;
+  g.forEach(function (x) { var f = x[0] - Math.floor(x[0]), d = Math.min(f, 1 - f, Math.abs(f - 0.64), Math.abs(f - 0.5)); if (d * L.plan.beat < (L.lv === "hard" ? 0.07 : 0.1)) on++; seen[x[1]] = 1; if (x[0] - last >= 1.5) gaps++; last = x[0]; }); if (beats - last >= 1.5) gaps++;
+  var bars = beats / 4, time = n ? on / n : 0, dens = n / bars, busy = dens < 0.8 ? dens / 0.8 : dens > 7 ? Math.max(0.2, 1 - (dens - 7) / 7) : 1, space = Math.min(1, gaps / (bars / 6)), kinds = Math.min(1, Object.keys(seen).length / 4), land = n && [0, 1, 4, 5, 6].indexOf(g[n - 1][1]) >= 0 ? 1 : 0.5, rep = 0; for (i = 2; i < n; i++) if (g[i][1] === g[i - 2][1] || g[i][1] === g[i - 1][1]) rep++; rep = n > 4 ? Math.min(1, rep / n * 3) : 0.3;
+  var s = n < 3 ? 0.1 : time * 0.35 + busy * 0.2 + space * 0.15 + kinds * 0.12 + land * 0.08 + rep * 0.1, w = [[time, "Your notes float around the beat. Pat your foot, and put them on it, or right between."], [busy, dens > 7 ? "So many notes! Pick half of them, and mean them." : "Do not be shy. Play a little more."], [space, "Where do you breathe? Leave a hole, and let the band fill it."], [kinds, "You used only a few notes. Walk up and down the scale a little."], [land, "End on a note that feels like home: 1, 2, 5, 6 or 7."], [rep, "Say something twice. When people hear it again, they remember it."]].sort(function (a, b) { return a[0] - b[0]; })[0];
+  if (space >= 1 && n >= 8) ev = ev.concat(tally(G, "space", 1)); if (s >= 0.85) ev = ev.concat(tally(G, "solo85", 1)); if (s >= 0.9) ev = ev.concat(tally(G, "solo90", 1)); return ev.concat(liveDone(G, L, s, count(n, "note") + ", " + pct(time) + " in time. " + (w[0] < 0.95 ? w[1] + " " : "It swings, it breathes, and it says something. ")));
+}
+function fillTick(G, L, dt) { L.lvl += dt * (L.free ? 0.05 : 0.09); L.beep -= dt; if (L.lvl >= 1.05) return fillDone(G, L, true); if (L.beep <= 0) { L.beep = 0.27; return [snd("G~" + clamp(Math.floor(L.lvl * 20), 0, 21))]; } return []; }
+function fillDone(G, L, over) {
+  var P = G.P, ev, was = P.jug; P.jug = over ? 100 : clamp(L.lvl * 100, 0, 100); dirty(G); ev = P.jug >= 80 && P.jug > was + 5 ? tally(G, "fill", 1) : []; if (over) ev = [snd("splash")].concat(ev, tally(G, "over", 1)); else ev.unshift(snd("good", 0, 0.6));
+  var t = over ? "It runs over, right into your shoes. But the jug is full." : P.jug > 90 ? "Full, to the last inch." : "The jug is " + Math.round(P.jug) + " percent full."; G.live = null; if (L.ret.run) return sessionPage(G, t, ev); go(G, "locker", { note: t }); return [{ hush: true }, help(t)].concat(ev);
+}
+function restTick(G, L) { G.P.energy = Math.min(100, G.P.energy + 0.02); return L.t >= L.n ? restDone(G, L) : []; }
+function restDone(G, L) { G.P.energy = clamp(G.P.energy + Math.min(20, L.t) * 1.6, 0, 100); dirty(G); G.live = null; return sessionPage(G, "You get up again. That helped.", []); }
+function listenTick(G, L) { return L.bt > L.plan.len ? liveDone(G, L, 1, "") : []; }
+
+// ---- After an exercise ---------------------------------------------------------------------------------------------------
+function liveDone(G, L, score, text) {
+  var P = G.P, d = L.d, ev = [{ track: null }], ret = L.ret; score = clamp(score, 0, 1); G.live = null;
+  if (d.k === "lag") return result(G, { title: "Timing check", lines: [text], ok: score > 0, again: "lag", back: ret.back || "settings", who: "drbeat" }, ev);
+  if (d.k === "listen") return result(G, { title: M.song(d.song).name, lines: ["You listened to the whole tune."], ok: true, back: "song:" + d.song, again: "listen:" + d.song, who: L.who, quiet: true }, ev.concat(tally(G, "listen", 1)));
+  var sk = P.skill[d.k]; P.skill[d.k] = sk === undefined ? score : sk * 0.65 + score * 0.35; ev = ev.concat(tally(G, "block", 1)); if (score >= 0.9) ev = ev.concat(tally(G, "block90", 1));
+  if (d.k === "play") ev = ev.concat(tally(G, "hit", L.hits), !d.learn && score >= 0.9 ? tally(G, "run90", 1) : [], !d.learn && score >= 0.95 ? tally(G, "run95", 1) : [], d.song === "anthem" && !d.learn && ret.run ? tally(G, "anthem", 1).concat(score >= 0.9 ? tally(G, "anthem90", 1) : []) : []);
+  if (d.k === "beat") ev = ev.concat(tally(G, "step", L.hits)); if (d.k === "drill") ev = ev.concat(tally(G, "dot", L.dots), L.dots === L.n ? tally(G, "drill100", 1) : []); if (d.k === "react" && !L.set.game && score >= 0.999) ev = ev.concat(tally(G, "cmd100", 1)); if (d.k === "breath") ev = ev.concat(tally(G, "air", 1));
+  var key = d.k + ":" + (d.song || d.set || ""), best = P.best[key] || 0; P.best[key] = Math.max(best, score); points(G, 2 + Math.round(score * 8));
+  var word = text + pct(score) + ". " + rng.pick(score >= 0.85 ? D.SAY.up : score >= 0.6 ? D.SAY.ok : D.SAY.low);
+  if (ret.run && P.run) { var r = P.run, cost = d.out ? 9 * r.hot : 4, tire = (d.k === "beat" || d.k === "drill" ? 10 : d.k === "tune" || d.k === "react" ? 3 : 6) * (P.have.soles ? 0.7 : 1); P.water = clamp(P.water - cost * (P.have.towel ? 0.7 : 1), 0, 100); P.energy = clamp(P.energy - tire, 0, 100); r.s.push(score); r.i++; dirty(G); return sessionPage(G, word, ev, L.who); }
+  if (ret.assign && P.assign) { points(G, 20); P.assign = null; ev = ev.concat(tally(G, "assign", 1)); word += " Your assignment is done. 20 points."; } else ev = ev.concat(tally(G, "practice", 1));
+  return result(G, { title: d.name + ": " + pct(score), lines: [word], ok: score >= 0.5, again: ret.again, back: ret.back || "practice", who: L.who }, ev);
+}
+function result(G, r, ev) { r.missed = r.missed || 0; go(G, "result", r); r.news = takeNews(G); return [{ hush: true }, amb("amb_band", 0.4)].concat(r.quiet ? [] : [snd(r.ok ? (r.big ? "fanfare" : "good") : "bad")], [say(r.lines.join(" "), r.who)], ev || []); }
+function liveKey(G, k) {
+  var L = G.live;
+  if (k === "escape") { G.live = null; if (L.ret.run) { return [{ track: null }].concat(sessionPage(G, "You stopped. Nothing is lost: do it again when you are ready.", [])); } return [{ hush: true }, { track: null }].concat(act(G, L.ret.back || "practice")); }
+  if (L.k === "fill") return k === "space" ? fillDone(G, L, false) : []; if (L.k === "rest") return k === "space" ? restDone(G, L) : [];
+  if (k === "r") { if (L.phase === "go" && L.track) return []; if (L.phase === "intro") L.t = 0; return [{ hush: true }, say(L.k === "react" ? (L.phase === "go" && !L.wait ? L.q[L.i][1] + " " : "") + keysText(L.set) : instr(G, L), L.who)]; }
+  if (L.phase === "intro") { if (k === "space" && L.t > 0.4) { L.t = 0.6; return [{ hush: true }]; } return []; }
+  return { play: notesKey, beat: notesKey, breath: notesKey, lag: notesKey, drill: drillKey, react: reactKey, tune: tuneKey, improv: improvKey, listen: function () { return []; } }[L.k](G, L, k);
+}
+function liveView(G) {
+  var L = G.live, items = [], K = function (k, label, main) { items.push(B(label, "k:" + k, null, main)); }; if (!L) return { id: "none", title: NAME, lines: [], items: [B("Home", "home", null, true)] };
+  if (L.k === "play") { K("space", "Play (Space)", true); if (L.contour) { K("up", "Higher (Up)"); K("down", "Lower (Down)"); } } if (L.k === "breath" || L.k === "lag") K("space", L.k === "lag" ? "With the click (Space)" : "Breath (Space)", true); if (L.k === "beat") { K("left", "Left foot", true); K("right", "Right foot"); }
+  if (L.k === "drill") ["up", "left", "right", "down", "space"].forEach(function (k, i) { K(k, D.WORD[k].charAt(0).toUpperCase() + D.WORD[k].slice(1) + ", " + KEYWORD[k], !i); }); if (L.k === "react") Object.keys(L.set.keys).forEach(function (k, i) { K(k, L.set.keys[k] + ", " + KEYWORD[k], !i); });
+  if (L.k === "tune") { K("up", "Higher (Up)", true); K("down", "Lower (Down)"); K("space", "That is it (Space)"); } if (L.k === "improv") for (var i = 1; i <= 7; i++) K(String(i), i + (L.drums ? ": " + ["snare", "kick", "hi-hat", "open hi-hat", "ride", "crash", "tom"][i - 1] : ""), i === 1); if (L.k === "fill") K("space", "Stop the water (Space)", true); if (L.k === "rest") K("space", "Get up (Space)", true);
+  if (!/fill|rest|listen/.test(L.k)) K("r", "R: say it again"); K("escape", L.k === "listen" ? "Stop (Escape)" : "Leave (Escape)", L.k === "listen"); return { id: "live" + L.d.name, title: L.d.name, lines: [], items: items, live: true, back: L.ret.back || "home" };
+}
+
+// ---- What happens in each event --------------------------------------------------------------------------------------------
+function Sc(t, who, s) { return { k: "scene", t: t, who: who || "narrator", s: s || null }; }
+function play(song, o) { var s = M.song(song), half = s.bars > 12 ? s.bars / 2 : s.bars, d = Object.assign({ k: "play", song: song }, o); if (s.bars <= 12) delete d.part; if (d.learn) { d.from = d.part === 2 ? half : 0; d.to = d.part === 2 ? s.bars : half; if (song === "anthem") { d.from = d.part === 2 ? 17 : 0; d.to = d.from + 8; } } d.name = d.name || (d.learn ? "Learn " + s.name + (s.bars > 12 ? (d.part === 2 ? ", second half" : ", first half") : "") : s.name); return d; }
+function march(song, n) { return { k: "beat", song: song, n: n || 48, out: 1, name: "March in time to " + M.song(song).name }; }
+function drill(song, call) { return { k: "drill", song: song, call: call, out: 1, name: (call ? "Drill to " : "Drill from memory: ") + M.song(song).name }; }
+function react(set, n, name) { return { k: "react", set: set, n: n, name: name, out: set !== "basics" ? 1 : 0 }; }
+var WATER = Sc("Water break! Drink, fill your jug if it is low, and sit in the shade for a moment.", "drbeat", "whistle"); WATER.brk = 1;
+function program(G, e) {
+  var P = G.P, y = yearOf(P), show = D.SHOW[y], set = D.SET[y], r = makeRng(hash(P.id + e.id)), w = P.week, S = [], a = show[0], b = show[1], c = show[2], opt = function (d) { d.opt = 1; return d; }, tune = { k: "tune", name: "Tune up" }, air = { k: "breath", name: "Breathing exercise" }, solo = function (n) { return { k: "improv", rep: n || 1, jazz: 1, name: "Your solo" }; }, warm = r.pick([play("slurs", { name: "Long tones" }), play("scale", { name: "Concert B flat scale" }), air]);
+  if (e.type === "camp") {
+    S = [Sc(["", "The gate of the practice field is open. Grass, white lines, and 90 people who do not know each other yet.", "Your legs hurt in places you did not know. Jamie waves from the shade.", "The sun is up early today, and so is Sergeant Stone.", "By now, your feet go left by themselves."][e.x], "narrator", "walk"), { k: "pack", set: "march" }];
+    if (e.x === 1) S.push(Sc("Line up! Tallest in the back, and mouths closed! We begin with standing. Yes, standing.", "sergeant", "whistle"), react("basics", 8, "The first commands"), opt(air), march("cadence", 32), WATER, play("fight", { learn: 1 }), opt(play("scale", { name: "Concert B flat scale" })));
+    if (e.x === 2) S.push(Sc("This is a football field. It has a line every five yards, and you take eight steps in between. Eight. Not seven and a hop.", "sergeant"), opt(react("basics", 8, "Commands, again")), march("fight", 48), react("field", 8, "Field commands"), WATER, play("fight", { learn: 1, part: 2 }), opt(tune), play("fight", {}));
+    if (e.x === 3) S.push(Sc("Today you get your dots. Page one is the opener, " + M.song(a).name + ". Write your name on it, because you will drop it.", "drbeat", "page"), opt(warm), drill(a, 1), WATER, play(a, { learn: 1 }), opt(play(a, { learn: 1, part: 2 })), march(a, 64));
+    if (e.x === 4) S.push(Sc("All of it today. The opener, the ballad and the closer. In the afternoon we put the feet under the notes.", "drbeat"), play(b, { learn: 1 }), opt(play(c, { learn: 1 })), WATER, drill(a, 1), opt(drill(c, 1)), play(a, {}), Sc("Tomorrow your families sit up there. Go home, eat, and sleep.", "drbeat"));
+    return S;
+  }
+  if (e.type === "march") return [Sc(r.pick(["The last bell rings. You carry your instrument through the back door, over the parking lot, out to the field.", "The grass is still wet from the sprinklers. The drumline is already playing on the hill.", "Dr. Beat climbs the tower with his metronome under his arm. It is louder than most trucks."]), "narrator", "walk"), { k: "pack", set: "march" }, Sc(r.pick(["Sets, everyone! Horns on the ground, and stretch.", "I want feet today. The sound comes from the feet."]), "drbeat", "whistle"), opt(warm), march(r.pick(show.concat(["cadence"])), 64), react("field", 8, "Field commands"), WATER, drill(e.d ? c : a, 1), play(e.d ? c : a, { learn: 1, part: w % 2 ? 1 : 2 }), opt(play(b, { learn: 1 })), opt(Object.assign({}, WATER)), play(e.d ? c : a, {}), Sc("Bring it in. Good work. Same time next time, and early is on time.", "drbeat")];
+  if (e.type === "dress") return [Sc("Dress rehearsal, under the lights. From the anthem to the last note, no stopping. If something breaks, keep going.", "drbeat", "whistle"), { k: "pack", set: "march" }, opt(tune), play("anthem", { learn: w === 1 ? 1 : 0 }), drill(a, 0), play(a, {}), WATER, play(b, {}), opt(drill(c, 0)), play(c, {}), Sc("That is a show. Hang up your worries with your hat. Tomorrow, we play it for real.", "drbeat")];
+  if (e.type === "sect") return [Sc("Only our section today, behind the band room, where the wall gives you your own sound back.", "jamie"), tune, play(r.pick(show), { learn: 1, who: "jamie", slow: 1, part: r() < 0.5 ? 1 : 2 }), opt(play("scale", { name: "Concert B flat scale", who: "jamie" })), play(r.pick(["fight", "saints"]), { learn: 1, who: "jamie" }), play(r.pick(show), { who: "jamie" }), Sc("See? It is easier with friends. Same wall, next week.", "jamie")];
+  if (e.type === "audition") return [Sc("Do not look so scared, dear. Nobody fails here. I only want to know where you sit.", "rivers"), { k: "pack", set: "jazz" }, Object.assign({ jazz: 1 }, tune), play("calls", { learn: 1, name: "Call and response" }), play(set[0], { learn: 1 }), solo(1), Sc("There is a person inside that sound. Good. You are " + D.CHAIRS[y] + ". Tuesday, seven in the morning. Bring coffee for me, and water for you.", "rivers")];
+  if (e.type === "jazz") { var tn = set[(w + (e.d > 1 ? 1 : 0)) % set.length]; return [Sc(r.pick(["Seven in the morning. The hallway is dark, but there is light and a bass line behind one door.", "The band room smells of coffee and valve oil. Somebody plays a slow blues on the piano.", "Rain on the windows. Ms. Rivers dims the lights. It feels like midnight."]), "narrator", "door"), { k: "pack", set: "jazz" }, Object.assign({ jazz: 1 }, tune), play("calls", { learn: 1, name: "Call and response" }), play(tn, { learn: 1, part: w % 2 ? 1 : 2 }), opt(play(set[0], { learn: 1 })), solo(w > 1 ? 2 : 1), play(tn, {}), Sc("First hour, everybody. Wash your cup. And listen to one record tonight, with the lights off.", "rivers", "bell")]; }
+  if (e.type === "show") return [Sc("Folding chairs, lemonade, and somebody's grandmother in the first row. It is only the families. It is the scariest audience there is.", "narrator", "door"), { k: "dress", set: "march" }, opt(tune), march("cadence", 32), play("fight", {}), drill(a, 0), play(a, {}), Sc("Four days ago, you could not stand still. Look at you now.", "sergeant", "applause"), { k: "hang" }];
+  if (e.type === "game") {
+    var away = e.x === "away", home2 = P.week === 3; return [Sc(away ? "Buses at the curb, engines on. You sit with the tubas. The tubas sit on everybody." : home2 ? "Homecoming. Flowers, old band jackets, and a parade around the stadium." : "Friday. All day long, nobody in band has heard one word of any class.", "narrator", away ? "bus" : "door"), { k: "pack", set: "game" }, { k: "dress", set: "march" }, Sc(away ? "Their stadium, their crowd. But when we play, it is our house. Let's go." : "Hats on. Eyes up. We go in by the north gate.", "drbeat", "rolloff"), march(away ? "cadence" : "fight", 48), play("anthem", {}), Sc("Kickoff!", "narrator", "kickoff"), react("stands", 9, "In the stands, first half"),
+      Object.assign(Sc("Halftime is coming. Drink something now, plumes on, and line up at the end zone.", "jamie"), { brk: 1 }), drill(a, 0), play(a, {}), play(b, {}), opt(drill(c, 0)), play(c, {}), Object.assign(Sc("The crowd is standing. Third quarter is ours to rest. Drink, and breathe, and somebody hands you a hot dog.", "narrator", "roar"), { brk: 1 }), react("stands", 7, "In the stands, last quarter"), { k: "final" }, Sc(away ? "It is late. The bus is dark and warm, and half the band is asleep on the other half." : "The lights go out, one tower after the other.", "narrator", away ? "bus" : "walk"), { k: "hang" }];
+  }
+  if (e.type === "contest") return [Sc("Forty buses, forty bands, and one field. " + (P.week === 3 ? "This is the state final. Everything since August was for these eight minutes." : "Your first judges sit up there behind glass."), "narrator", "bus"), { k: "pack", set: "game" }, { k: "dress", set: "march" }, tune, opt(play("scale", { name: "Concert B flat scale" })), Object.assign(Sc("Last water. Gloves clean, shoes clean. Look at the person beside you. That is who you play for.", "drbeat"), { brk: 1 }), Sc("Judges ready. Drum major, is your band ready? You may take the field.", "narrator", "applause"), drill(a, 0), play(a, {}), play(b, {}), drill(c, 0), play(c, {}), { k: "rating", band: "march" }, { k: "hang" }];
+  var fest = e.type === "festival"; return [Sc(fest ? "A real theater, with red curtains. The other schools have their own light crew. You have Ms. Rivers." : "The Corner Cafe. Eleven tables, one small stage, and the smell of cinnamon.", "narrator", "door"), { k: "dress", set: "jazz" }, Object.assign({ jazz: 1 }, tune), Sc("Play to the back table. Smile at the drummer. And if you get lost, listen to the bass.", "rivers"), play(set[0], {}), solo(fest ? 2 : 1), play(set[1], {}), opt(play(set[set.length - 1], {})), { k: "rating", band: fest ? "jazz" : "gig" }];
+}
+function beginEvent(G, id) {
+  var P = G.P, e = events(P).filter(function (x) { return x.id === id; })[0]; if (!e) return home(G); if (P.run) return P.run.id === id ? sessionPage(G, "", []) : locked("First finish " + low(P.run.title) + ". It is waiting for you on the home page."); if (!P.cnt.fit) return locked("First get your uniform and your instrument.");
+  var s = state(G, e), t = now(G), how, at0 = startOf(P, e); if (s === "done") return locked("You did that already."); if (s === "later") return locked(e.title + " " + stateText(G, e) + ". The practice room is always open. Or choose your own pace in the settings.");
+  if (P.clock === "pace") { sleep(G); how = P.jug >= 90 ? "early" : "pace"; } else how = s === "past" ? "makeup" : t < at0 ? "early" : t < at0 + 3e5 ? "on" : "late";
+  if (e.type === "class") return openLesson(G, unitFor(P, e.x), 0, { id: id, how: how }); if (e.type === "exam") { if (P.quiz && P.quiz.ev && P.quiz.ev.id === id) return act(G, "resumequiz"); return startQuiz(G, { title: "The year's exam", who: "drbeat", exam: true, ev: { id: id, how: how }, back: "home", items: examItems(P) }, "The exam for this year. 15 questions from all your classes. You need 70 percent, and you may take it again."); }
+  var wx = D.WEATHER[hash(P.id + id) % D.WEATHER.length], out = /camp|march|dress|show|game|contest/.test(e.type), steps = program(G, e); if (e.type === "camp") wx = D.WEATHER[0]; if (G.S.length === "short") steps = steps.filter(function (x) { return !x.opt; });
+  P.run = { id: id, type: e.type, title: e.title, how: how, i: 0, s: [], steps: steps, hot: out ? wx[1] : 0.5, out: out, secs: 0, seen: t, len: e.len, us: 0, them: 0, full: G.S.length === "real" && /camp|march|jazz|sect|dress/.test(e.type) }; dirty(G);
+  var x = { early: P.clock === "pace" ? "You came early, with a full jug. That is how it is done." : "You are early. To be early is to be on time.", on: "You are right on time.", late: "You are late. The others are already there. Run!", makeup: "This was missed, so you make it up now. The band is kind enough to do it with you again.", pace: "" }[how];
+  return sessionPage(G, [e.title + ".", out ? wx[0] : "", x, P.jug < 20 && out ? "Your water jug is almost empty. Fill it with F before you begin." : ""].filter(Boolean).join(" "), []);
+}
+// The page between two exercises: what was said, how you feel, and what comes next.
+function sessionPage(G, text, ev, who) {
+  var P = G.P, r = P.run, said = text ? [say(text, who)] : [], lines = text ? [text] : []; if (!r) return home(G); var t = now(G), gap = (t - r.seen) / 1000; r.secs += clamp(gap, 0, 600); r.seen = t;
+  for (;;) {
+    var x = r.steps[r.i]; if (!x) { if (r.full && r.secs < r.len * 57) { more(r); r.last = "It is " + Math.round(r.secs / 60) + " minutes in, of " + r.len + ". We go again."; said.push(say(r.last, "drbeat")); lines.push(r.last); continue; } return finishEvent(G, said, ev); }
+    if (x.k === "scene") { if (x.s) said.push({ after: x.s }); said.push(say(x.t, x.who)); lines.push((x.who === "narrator" ? "" : D.ROLES.filter(function (q) { return q.id === x.who; })[0].name.split(",")[0] + ": ") + x.t); if (x.brk) { P.energy = clamp(P.energy + (P.have.snack ? 40 : 25), 0, 100); } r.i++; continue; }
+    if (x.k === "final") { r.i++; if (r.us === r.them) r.us += 3; var won = r.us > r.them, f = "Final score: Riverbend " + r.us + ", the other team " + r.them + ". " + (won ? "We won! The whole band plays the fight song, and nobody can hear it over the crowd." : "We lost the game. But people stayed in their seats to hear the band. They always do."); said.push({ after: won ? "roar" : "aww" }, say(f)); lines.push(f); continue; }
+    if (x.k === "rating") { r.i++; var q2 = rate(G, x.band); ev = (ev || []).concat(q2.ev); said = said.concat(q2.said); lines = lines.concat(q2.lines); continue; } break;
+  }
+  if (P.water < 25) { said.push(snd("tired"), say(rng.pick(D.SAY.thirst))); lines.push("You are very thirsty."); } else if (P.energy < 20) { said.push(snd("tired"), say(D.SAY.tiredtext[0])); lines.push("You are worn out."); }
+  dirty(G); go(G, "session", { lines: lines }); return [{ hush: true }, { track: null }, amb(r.out ? (/game|contest/.test(r.type) ? "amb_stadium" : "amb_field") : /gig|festival/.test(r.type) ? "amb_club" : "amb_band", 0.6)].concat(said, ev || []);
+}
+function more(r) { var l = r.steps.filter(function (x) { return x.name || x.brk; }).map(function (x) { var y = JSON.parse(JSON.stringify(x)); if (y.k === "play" && y.learn && M.song(y.song).bars > 12) { y.part = y.part === 2 ? 1 : 2; y = play(y.song, { learn: 1, part: y.part, who: y.who, slow: y.slow }); } return y; }), n = r.base || (r.base = l.length); r.steps = r.steps.concat(l.slice(0, n)); }
+function stepName(x) { return x.k === "pack" ? "pack your things" : x.k === "dress" ? "get dressed: " + D.DRESS[x.set].name : x.k === "hang" ? "take off your uniform, and hang it up" : low(x.name); }
+function sessionView(G) {
+  var P = G.P, r = P.run, x = r.steps[r.i], dry = P.water < 12, news = G.page.news || (G.page.news = takeNews(G)); return { id: "session" + r.id + "." + r.i, title: r.title, lines: G.page.lines.concat(news, [body(P)]), items: [B("N. Next: " + stepName(x), "step", "n", !dry), B("D. Drink", "drink", "d", dry && P.jug >= 5), B("F. Fill your water jug", "fill", "f", dry && P.jug < 5), B("R. Sit down and rest for a moment", "rest", "r"), B("W. Where are we?", "where", "w"), B("L. Leave. Your place is kept", "home", "l")], back: "home" };
+}
+function step(G) {
+  var P = G.P, r = P.run; if (!r) return home(G); var x = r.steps[r.i]; if (!x) return sessionPage(G, "", []); if (P.water < 12 && x.name) return [snd("tired"), say(P.jug >= 5 ? "Stop. You are not going out there like that. Drink first." : "Stop. You are dizzy, and your jug is empty. Fill it, and drink.", "sergeant", true)];
+  if (x.k === "pack") { var pk = D.PACK[x.set]; go(G, "pack", { set: x.set, order: rng.shuffle(pk.yes.concat(pk.no)).map(function (q) { return q[0]; }), got: {} }); return [{ hush: true }, help("What do you take along? Choose your things, and then press G to go.")]; }
+  if (x.k === "dress") { var ds = D.DRESS[x.set]; go(G, "dress", { set: x.set, order: rng.shuffle(ds.list.concat(ds.no)).map(function (q) { return q[0]; }), on: [], bad: 0, t0: now(G) }); return [{ hush: true }, snd("w_cloth"), help("Get dressed: " + ds.name + ". What goes on first?")]; }
+  if (x.k === "hang") return hang(G, true); return startLive(G, x, { run: true, back: "home" });
+}
+function hang(G, run) { var P = G.P, ev; P.worn = false; ev = tally(G, "hang", 1); points(G, 5); var t = "Pants on the crease, jacket buttoned, gloves in the pocket. It hangs by its number again."; if (run) { P.run.i++; return [snd("w_hang")].concat(sessionPage(G, t, ev)); } go(G, "locker", { note: t }); return [snd("w_hang"), help(t)].concat(ev); }
+function dressView(G) {
+  var p = G.page, s = D.DRESS[p.set]; return { id: "dress" + p.on.length + "." + p.bad, title: "Get dressed: " + s.name, lines: [p.note || "Put things on in the right order.", p.on.length ? "You wear: " + p.on.map(function (i) { return low(s.list.filter(function (x) { return x[0] === i; })[0][1].split(",")[0]); }).join(", ") + "." : "You wear a T-shirt and shorts."], items: p.order.filter(function (i) { return p.on.indexOf(i) < 0; }).map(function (i, k) { var x = s.list.concat(s.no).filter(function (y) { return y[0] === i; })[0]; return B((k + 1) + ". " + x[1], "wear:" + i, k < 9 ? String(k + 1) : null, !k); }), back: "sessionback" };
+}
+function wear(G, id) {
+  var p = G.page, P = G.P, s, x, need; if (p.id !== "dress") return []; s = D.DRESS[p.set]; x = s.no.filter(function (y) { return y[0] === id; })[0];
+  if (x) { p.bad++; p.order = p.order.filter(function (i) { return i !== id; }); p.note = x[2]; G.pv++; return [{ hush: true }, snd("bad", 0, 0.6), help(x[2])]; } x = s.list.filter(function (y) { return y[0] === id; })[0]; if (!x || p.on.indexOf(id) >= 0) return [];
+  need = x[3].filter(function (i) { return p.on.indexOf(i) < 0; })[0]; if (need) { p.bad++; p.note = "Not yet. First: " + low(s.list.filter(function (y) { return y[0] === need; })[0][1]) + "."; G.pv++; return [{ hush: true }, snd("bad", 0, 0.6), help(p.note)]; }
+  p.on.push(id); p.note = x[1] + ": on."; G.pv++; if (p.on.length < s.list.length) return [{ hush: true }, snd(x[2]), help(p.note + " " + (s.list.length - p.on.length) + " to go.")];
+  var score = clamp(1 - p.bad * 0.15, 0, 1), ev = tally(G, "dress", 1), secs = Math.round((now(G) - p.t0) / 1000), t = "Inspection! " + (p.bad ? "It took you " + count(p.bad, "mistake") + ", but now everything sits right." : p.set === "march" ? "Shoes shine. Collar closed. Gloves like snow. Not one thing wrong with you." : "Look at you. The room will hear you better already.") + " " + (secs < 600 ? count(secs, "second") + " to dress." : ""); if (!p.bad) ev = ev.concat(tally(G, "dress100", 1)); if (p.set === "march") P.worn = true; P.run.s.push(score); P.run.i++; return [snd(x[2])].concat(sessionPage(G, t, ev, p.set === "march" ? "sergeant" : "rivers"));
+}
+function packView(G) { var p = G.page, s = D.PACK[p.set], n = Object.keys(p.got).length; return { id: "pack", title: "Pack your things", lines: ["Take what you need, and nothing else."], items: p.order.map(function (i) { var x = s.yes.concat(s.no).filter(function (y) { return y[0] === i; })[0]; return { t: "check", label: x[1], value: !!p.got[i], act: "take:" + i }; }).concat([B("G. Go, with " + count(n, "thing"), "packed", "g", true)]), back: "sessionback" }; }
+function packed(G) {
+  var p = G.page, P = G.P, s, no, extra, t, ev = [], score; if (p.id !== "pack") return []; s = D.PACK[p.set]; no = s.yes.filter(function (x) { return !p.got[x[0]]; }); extra = s.no.filter(function (x) { return p.got[x[0]]; }); score = clamp(1 - no.length * 0.2 - extra.length * 0.1, 0, 1); P.run.s.push(score); P.run.i++;
+  if (!no.length && !extra.length) { ev = tally(G, "pack100", 1); t = "You have everything. Your bag is light, and your head too."; } else { t = (no.length ? "You forgot: " + no.map(function (x) { return low(x[1]); }).join(", ") + ". " : "") + (extra.length ? "And nobody needs: " + extra.map(function (x) { return low(x[1]); }).join(", ") + ". " : ""); if (!p.got.jug) { P.jug = Math.min(P.jug, 40); t += "Jamie lends you a small bottle. "; } if (!p.got.sun && p.set === "march") { P.run.hot += 0.2; t += "Without sunscreen, the sun bites. "; } if (!p.got.horn) t += "You run back for your instrument, and everybody watches. "; }
+  return [snd("w_zip")].concat(sessionPage(G, t, ev, "jamie"));
+}
+function mean(l) { return l.length ? l.reduce(function (a, b) { return a + b; }, 0) / l.length : 0; }
+function rate(G, band) {
+  var P = G.P, m = mean(P.run.s), hundred = Math.round(55 + m * 45 - (1 - P.water / 100) * 2), ev = [], said = [], lines = [], t; if (band === "gig") { t = m > 0.8 ? "Nobody touches the cinnamon rolls until the last note. Then the whole cafe stands up. Somebody asks when you play again." : m > 0.55 ? "Warm applause. A man at the back table closes his eyes and nods, exactly on two and four." : "Polite applause. The owner says: come back next month. He means it, too."; said.push({ after: "applause" }, say(t)); return { ev: ev, said: said, lines: [t] }; }
+  var div = m >= 0.82 ? "one, superior" : m >= 0.65 ? "two, excellent" : m >= 0.45 ? "three, good" : "four, fair", place = m >= 0.8 ? 1 : m >= 0.7 ? 2 : m >= 0.6 ? 3 : m >= 0.45 ? 6 : 11, final = P.week === 3 || band === "jazz"; t = (band === "jazz" ? "The judges write for a long time. " : "Forty drum majors stand in one line. ") + "Riverbend High: " + hundred + " points. Rating: " + div + "."; lines.push(t); said.push({ after: "swell" }, say(t));
+  if (m >= 0.82) ev = ev.concat(tally(G, "superior", 1)); if (final) { t = place === 1 ? (band === "jazz" ? "Best band of the festival: Riverbend High!" : "State champions: the Thunderhawks of Riverbend High!") : "Riverbend finishes in place " + place + "."; lines.push(t); said.push({ after: place === 1 ? "fanfare" : "applause" }, say(t)); if (place === 1) ev = ev.concat(tally(G, band === "jazz" ? "jazzwin" : "state", 1)); }
+  t = m >= 0.82 ? "I have waited years to hear that number. Thank you." : "Now we know what to work on. A score is only a letter from somebody who listened."; lines.push((band === "jazz" ? "Ms. Rivers: " : "Dr. Beat: ") + t); said.push(say(t, band === "jazz" ? "rivers" : "drbeat")); return { ev: ev, said: said, lines: lines };
+}
+function finishEvent(G, said, ev) {
+  var P = G.P, r = P.run, s = mean(r.s), T2 = r.type, bonus = { early: 20, on: 15, pace: 12, late: 6, makeup: 5 }[r.how], base = Math.round(20 + s * 40), lines = [], who = /jazz|gig|festival|audition/.test(T2) ? "rivers" : T2 === "sect" ? "jamie" : "drbeat"; ev = ev || []; P.run = null; P.done[r.id] = { s: s, how: r.how }; points(G, base + bonus);
+  ev = ev.concat(tally(G, "came", /camp|march|jazz|sect|dress/.test(T2) ? 1 : 0), tally(G, { camp: "camp", march: "reh", jazz: "reh", sect: "reh", dress: "reh", game: "game", contest: "contest", gig: "gig", festival: "gig", show: "shows", audition: "audition" }[T2], 1), r.how === "early" ? tally(G, "early", 1) : r.how === "late" ? tally(G, "late", 1) : r.how === "makeup" ? tally(G, "makeup", 1) : [], r.full && r.secs >= r.len * 57 ? tally(G, "full", 1) : []);
+  lines = said.filter(function (x) { return x.say; }).map(function (x) { return x.say; }); lines.push(r.title + ": " + pct(s) + ". " + (base + bonus) + " points" + (r.how === "early" ? ", with 20 for being early" : r.how === "makeup" ? ". Next time, come at the real hour for more points" : "") + "."); var a = assign(G); if (a) lines.push(a.t); said.push(say(lines.slice(a ? -2 : -1).join(" "), who));
+  go(G, "result", { title: r.title + ": done", lines: lines, ok: true, back: "home", missed: 0}); G.page.next = P.assign ? B("A. Do your assignment now", "assign", "a", true) : null; G.page.news = takeNews(G); return [{ hush: true }, { track: null }, amb("amb_band", 0.4)].concat(said, ev);
+}
+// The directors remember what you can do. What is weakest becomes your assignment.
+function assign(G) {
+  var P = G.P, k = Object.keys(P.skill).filter(function (x) { return SKILL[x]; }).sort(function (a, b) { return P.skill[a] - P.skill[b]; })[0]; if (!k) return null; var y = yearOf(P), show = D.SHOW[y], set = D.SET[y], hard = P.skill[k] < 0.6, d = { play: rng.pick([play(rng.pick(show), { learn: 1, slow: hard ? 1 : 0 }), play(rng.pick(set), { learn: 1, slow: hard ? 1 : 0 })]), beat: march(rng.pick(["cadence", "fight"]), 64), drill: drill(show[0], 1), react: react(rng.pick(["basics", "field"]), 10, "Commands"), tune: { k: "tune", n: 4, name: "Tuning, four times" }, improv: { k: "improv", rep: 2, jazz: 1, name: "Two choruses of blues" }, breath: { k: "breath", name: "Breathing exercise" } }[k];
+  P.assign = { name: low(d.name), d: d }; dirty(G); return { t: (hard ? "What needs the most care now is " : "To get even better, work on ") + (k === "play" ? "your notes" : k === "improv" ? "your solos" : SKILL[k]) + ". Your assignment: " + low(d.name) + (d.slow ? ", slowly" : "") + "." };
+}
+function party(G) {
+  var P = G.P, y = P.year - 1, l; if (y >= 5) l = ["The alumni band finishes another season. The knees are older. The fight song is not."]; else if (y === 4) l = ["Your last game. Your last bow. The whole band stands in two lines, and you walk through the middle, slowly.", "Dr. Beat gives you the old metronome with the cracked corner. He says: it never once told me I was good. Only when I was late.", "You graduate, " + P.name + ". Letter jacket, diploma, and a sound that is your own. The alumni band meets on Mondays, if you ever miss us."]; else l = ["The band banquet. Paper tablecloths, too much spaghetti, and everybody dressed up.", "Dr. Beat calls your name: " + P.name + ". You are now " + D.RANKS[P.year].toLowerCase() + ", and " + D.CHAIRS[P.year] + ".", "Jamie whistles so loud that a glass falls over. Next year: new show, new tunes, new missions."];
+  points(G, 100); go(G, "party", { title: y === 4 ? "Graduation" : "The end of the year", lines: l.concat(["100 points."]), news: takeNews(G) }); return [{ hush: true }, { track: null }, amb(null), snd("fanfare"), snd("cheer", 0, 0.6)].concat(l.map(function (x) { return say(x); }));
+}
+
+// ---- The practice room ---------------------------------------------------------------------------------------------------------
+function skills(P) { var y = yearOf(P); return [["commands", "The first commands", react("basics", 10, "The first commands")], ["fieldc", "Field commands", react("field", 10, "Field commands")], ["march", "March in time", march("cadence", 32)], ["drill", "Drill, with the moves called out", drill(D.SHOW[y][0], 1)], ["tune", "Tune your marching instrument", { k: "tune", n: 3, name: "Tune up" }], ["breath", "Breathing exercise", { k: "breath", name: "Breathing exercise" }], ["calls", "Call and response", play("calls", { learn: 1, name: "Call and response" })], ["solo", "Play a solo on the blues", { k: "improv", rep: 2, jazz: 1, name: "Two choruses of blues" }], ["stands", "In the stands at a game", react("stands", 8, "In the stands")]]; }
+var TUNES = Object.keys(M.SONGS).filter(function (s) { return !/calls|cadence/.test(s); });
+function practiceView(G) {
+  var P = G.P, a = P.assign; return { id: "practice", title: "The practice room", lines: ["A small room, a stand, and nobody listening. Always open."].concat(a ? ["Your assignment: " + a.name + "."] : []), items: (a ? [B("A. Do your assignment: " + a.name, "assign", "a", true)] : []).concat(skills(P).map(function (s, i) { var k = P.best[s[2].k + ":" + (s[2].song || s[2].set || "")]; return B((i + 1) + ". " + s[1] + (k ? ", best " + pct(k) : ""), "skill:" + s[0], String(i + 1), !a && !i); }), TUNES.map(function (s) { return B("Tune: " + M.SONGS[s].name + (P.best["play:" + s] ? ", best " + pct(P.best["play:" + s]) : ""), "song:" + s); }), [B("T. Timing check, for your keyboard and headphones", "lag", "t"), B("Back", "home", "b")]), back: "home" };
+}
+function songView(G) { var id = G.page.song, s = M.song(id), P = G.P; return { id: "song" + id, title: s.name, lines: [s.about.charAt(0).toUpperCase() + s.about.slice(1) + ". You play it on " + M.INST[s.jazz ? P.ji : P.mi].name.toLowerCase() + "."], items: [B("1. Listen to the whole band", "listen:" + id, "1", true), B("2. Learn it, phrase by phrase" + (s.bars > 12 ? ", first half" : ""), "learnsong:" + id + ":1", "2")].concat(s.bars > 12 ? [B("3. Learn the second half", "learnsong:" + id + ":2", "3")] : [], [B("4. Play it with the band", "playsong:" + id, "4")], !s.jazz && s.beats === 4 && s.style !== "warm" ? [B("5. March to it", "marchsong:" + id, "5"), B("6. Its drill, with the moves called out", "drillsong:" + id, "6")] : [], [B("Back", "practice", "b")]), back: "practice" }; }
+
+// ---- The courses ----------------------------------------------------------------------------------------------------------------
+function unitFor(P, x) { var m = /^([a-z]+)(\d)$/.exec(x), l = C.ALL.filter(function (u) { return u.course === m[1] && u.year === yearOf(P); }); return l[+m[2] % l.length].id; }
+function coursesView(G) { var P = G.P, items = []; C.COURSES.forEach(function (c) { items.push(T(c[1] + ", " + C.ALL.filter(function (u) { return u.course === c[0] && P.unit[u.id] >= PASS; }).length + " of " + C.ALL.filter(function (u) { return u.course === c[0]; }).length + " passed:")); C.ALL.filter(function (u) { return u.course === c[0]; }).forEach(function (u, i) { items.push(B(c[1] + " " + (i + 1) + ": " + u.name + ", " + D.YEARS[u.year].toLowerCase() + (P.unit[u.id] >= PASS ? ", passed" : ""), "unit:" + u.id)); }); }); return { id: "courses", title: "Courses", lines: ["You can study ahead at any time. The classes in your week open the next units for you."], items: items.concat([B("Back", "home", "b", true)]), back: "home" }; }
+function openLesson(G, id, i, ev) { go(G, "lesson", { unit: id, step: i, ev: ev || null }); return [{ hush: true }, { track: null }, amb("amb_class", 0.8), snd("page")].concat(readLesson(G)); }
+function readLesson(G) { var u = C.BY[G.page.unit], l = u.learn[G.page.step]; return [say(dot(l[0]) + " " + l[1], u.who)].concat(l[2] ? [{ after: l[2] }] : []); }
+function ask(x, src) { var o = rng.shuffle([x[1], x[2], x[3]]); return { q: x[0], o: o, r: o.indexOf(x[1]), why: x[4] || "", snd: x[5] || null, src: src }; }
+function examItems(P) { var l = []; C.ALL.forEach(function (u) { if (u.year === yearOf(P)) u.quiz.forEach(function (q) { l.push(ask(q, u.name)); }); }); return rng.shuffle(l).slice(0, 15); }
+function startQuiz(G, q, intro) { q.i = 0; q.good = 0; q.missed = []; G.P.quiz = q; dirty(G); go(G, "quiz"); return [{ hush: true }, amb("amb_class", 0.5), say(intro, q.who)].concat(readQ(G)); }
+function readQ(G) { var q = G.P.quiz, x = q.items[q.i], o = x.o.map(function (a, i) { return (i + 1) + ": " + dot(a); }).join(" ").replace(/\?\./g, "?"), h = say("Question " + (q.i + 1) + ". " + x.q, q.who); return x.snd ? [h, { after: x.snd }, say(o, q.who)] : [h, say(o, q.who)]; }
+function quizView(G) { var q = G.P.quiz, x = q.items[q.i]; return { id: "quiz" + q.i + q.title, title: q.title + ", " + (q.i + 1) + " of " + q.items.length, lines: [q.last || "", x.q].filter(Boolean), items: x.o.map(function (a, i) { return B((i + 1) + ". " + a, "answer:" + i, String(i + 1), !i, !i && !G.S.voicesOn ? x.q : null); }).concat([B(x.snd ? "R. Play it again" : "R. Read it again", "again", "r"), B(q.ev ? "L. Leave, and keep your place" : "L. Leave", "leave", "l")]), back: "leave" }; }
+function answer(G, i) {
+  var P = G.P, q = P.quiz, x = q.items[q.i], ok = i === x.r, ev = [{ hush: true }]; if (!x.o[i]) return []; if (ok) { q.good++; ev = ev.concat(tally(G, "right", 1)); } else q.missed.push({ q: x.q, a: x.o[x.r], why: x.why }); q.last = ok ? rng.pick(["Right.", "Yes.", "Correct.", "That's it."]) + (x.why ? " " + x.why : "") : "No. It is: " + dot(x.o[x.r]) + (x.why ? " " + x.why : "");
+  ev.push(snd(ok ? "good" : "bad", 0, 0.7), say(q.last, q.who)); q.i++; dirty(G); if (q.i < q.items.length) { G.pv++; return ev.concat(readQ(G)); }
+  var s = q.good / q.items.length, pass = s >= PASS, lines = [q.good + " of " + q.items.length + " right, " + pct(s) + "."], first = false, next = null, e = q.ev; P.quiz = null; G.missed = q.missed;
+  if (q.unit) { first = pass && !(P.unit[q.unit] >= PASS); P.unit[q.unit] = Math.max(P.unit[q.unit] || 0, s); if (first) { points(G, 30); ev = ev.concat(tally(G, "unit", 1), tally(G, "u_" + C.BY[q.unit].course, 1)); } lines.push(pass ? "You passed." + (first ? " 30 points." : "") : "You need 70 percent. Read what you missed, and take it again."); }
+  else { P.exam[P.year] = Math.max(P.exam[P.year] || 0, s); lines.push(pass ? "You passed the exam! 60 points." : "You need 70 percent. Study a little, and take it again."); if (pass) points(G, 60); if (s === 1) ev = ev.concat(tally(G, "exam100", 1)); }
+  if (e && pass && events(P).some(function (z) { return z.id === e.id; })) { P.done[e.id] = { s: s, how: e.how }; ev = ev.concat(e.how === "early" ? tally(G, "early", 1) : e.how === "late" ? tally(G, "late", 1) : []); next = B("N. Back to the band room", "home", "n", true); }
+  var r = result(G, { title: q.title + ": " + (pass ? "passed" : "not yet"), lines: lines, ok: pass, big: q.exam && pass, missed: q.missed.length, next: next, again: e && !pass ? "event:" + e.id : q.unit ? "quiz:" + q.unit : null, back: e ? "home" : "unit:" + q.unit, who: q.who }, []); return ev.concat(r.slice(1));
+}
+
+// ---- Settings and help ----------------------------------------------------------------------------------------------------------
+function settingsView(G) {
+  var S = G.S, P = G.P, pl = G.plat, ck = function (label, k) { return { t: "check", label: label, value: S[k], act: "set:" + k }; }, pick = function (label, o, v, a) { return { t: "choose", label: label, options: Object.keys(o).map(function (k) { return [k, o[k]]; }), value: v, act: a }; }, items = [];
+  if (P) items.push({ t: "choose", label: "The clock", options: CLOCKS, value: P.clock, act: "clock" }); items.push(pick("How hard", LEVELS, S.level, "level"), pick("How long a rehearsal is", LENGTHS, S.length, "length"), ck("No rush: the music waits for you, note by note", "noRush"), B("T. Timing check, for your keyboard and headphones", "lag", "t"));
+  if (P) items.push(ck("Remind me before rehearsals and games, also when the game is closed", "remind")); items.push(ck("The directors and the narrator speak", "voicesOn"), { t: "choose", label: "Whose voice", options: (pl.piper ? [["piper", "AI voices (Piper), one for each person. Each downloads the first time, about 60 MB."]] : []).concat([["reader", "Your screen reader's voice"], ["system", pl.name === "android" ? "The phone's voices" : "The computer's voices"]]), value: S.voiceKind === "piper" && !pl.piper ? "system" : S.voiceKind, act: "voicekind" });
+  if (pl.piperMissing) items.push(T("The natural AI voices (Piper) are not installed, so your computer's voices are used. Run the Linux installer again to add them."));
+  D.ROLES.forEach(function (r) { if (pl.piper) items.push({ t: "choose", label: r.name + ": voice", options: D.PIPER_VOICES, value: S.voices[r.id], act: "voice:" + r.id }); else if (pl.phoneVoices && pl.phoneVoices.length) items.push({ t: "choose", label: r.name + ": voice", options: [["", "The phone's own voice"]].concat(pl.phoneVoices), value: S.phoneVoices[r.id] || "", act: "phonevoice:" + r.id }); });
+  items.push({ t: "choose", label: "How fast they talk", options: [["0.85", "Slow"], ["1", "Normal"], ["1.15", "Fast"], ["1.3", "Very fast"], ["1.6", "Fastest"]], value: String(S.voiceRate), act: "setn:voiceRate" }, ck("Music and sounds", "sounds"), { t: "choose", label: "Volume", options: [["50", "Quiet"], ["70", "Medium"], ["85", "Loud"], ["100", "Loudest"]], value: String(S.volume), act: "setn:volume" }, ck("Background sounds: the field, the stadium, the band room", "ambience"), { t: "choose", label: "Background volume", options: [["20", "Quiet"], ["40", "Medium"], ["60", "Loud"]], value: String(S.ambVolume), act: "setn:ambVolume" }, ck("App voice reads short messages and menus (turn off if your screen reader does)", "speech"));
+  if (pl.speakMenusOption) items.push(ck("Read buttons aloud as I move", "speakMenus")); items.push(ck("Show the pictures", "pictures"), ck("Large text", "large"), ck("High contrast", "contrast"), B("Back", P ? "home" : "signinpage", "b", true)); return { id: "settings", title: "Settings", lines: ["Changes are saved by themselves."], items: items, back: P ? "home" : "signinpage" };
+}
+function helpLines() {
+  return ["Dr. Beat is a school career in band: four years of marching band and jazz band, with real rehearsal times, football games, contests, concerts and classes.", "The clock is real. Marching rehearsal is on Monday and Wednesday at 3:30 in the afternoon, jazz on Tuesday and Thursday at 7 in the morning, the game on Friday evening. Things open one hour before. Early gives the most points. Whatever you miss, you can make up at any time. If you like it better, choose your own pace in the settings: then the next thing always waits for you.",
+    "Tab and Shift+Tab move between the buttons. Enter or Space presses one. Most buttons also have a letter or a number, which is said first. Escape goes back.", "On a phone, swipe and double tap with TalkBack, or just touch. For the music, a keyboard, or TalkBack turned off for a moment, is more exact.", "Do the timing check first. It is in the settings and in the practice room. It makes the game fit your keyboard, headphones and speakers.",
+    "Playing: press Space for each note of your part. On Easy, you play only the notes on the beat. On Hard, press Up when the tune goes up, and Down when it goes down.", "Marching: Left arrow and Right arrow are your feet. In drill, the arrows are the direction, and Space is mark time. A new move begins every eight counts.", "In every exercise: Escape leaves it, and R says again what to do, before the music starts. Space skips the talking.",
+    "Water: marching makes you thirsty and tired. D drinks, R rests, and F fills the jug. The sound climbs as the jug gets full: press Space just before the top. When you are dry, everything gets harder, and at the end the sergeant takes you off the field.", "Uniforms go on in a certain order. After the show, hang yours up.", "Your directors listen to every exercise, and remember. After each rehearsal, they give you an assignment for what is weakest. This happens inside the game, on this device. Nothing is sent anywhere.",
+    "No rush, in the settings, takes the clock out of the music. Real length makes a rehearsal as long as in real life.", "Every step is saved by itself. If you leave a rehearsal or an exam, your place is kept.", "F1 is help. F2 turns the app voice on and off. F3 turns sounds on and off. F4 turns background sounds on and off.", "The instruments are real recordings, by Versilian Studios, shared with everybody as CC0. Heat and water advice here is general. If somebody is in danger, call 911, or the number of your country.",
+    "Dr. Beat " + VERSION + ". Copyright (C) 2026 Carol and Josh (jhdrummer3). Free software, GNU AGPL version 3 or later. Riverbend High and all its people are made up."];
+}
+
+// ---- What a button does ------------------------------------------------------------------------------------------------------------
+function signedIn(G, p) { G.P = p; G.store.current = p.id; dirty(G); return home(G, "Welcome back, " + p.name + "."); }
+function act(G, a, value, values) {
+  var i = a.indexOf(":"), cmd = i < 0 ? a : a.slice(0, i), arg = i < 0 ? "" : a.slice(i + 1), P = G.P, S = G.S, p = G.page, y; values = values || {};
+  switch (cmd) {
+    case "signinpage": return signin(G);
+    case "signout": dirty(G); G.store.current = null; return signin(G, "Signed out. Your progress is saved.").concat(S.remind ? [{ away: null }] : []);
+    case "signin": y = G.store.players[arg]; if (!y) return signin(G); if (y.pin) { go(G, "pin", { who: arg }); return [{ hush: true }, help("Type your PIN, " + y.name + ".")]; } return signedIn(G, y);
+    case "pinok": y = G.store.players[p.who]; if (!y) return signin(G); if (hash(y.id + String(values.pin || "").trim()) === y.pin) return signedIn(G, y); go(G, "pin", { who: y.id, note: "That PIN is not right. Try again." }); return locked("That PIN is not right. Try again.");
+    case "newplayer": go(G, "newplayer", { mi: "trumpet", ji: "trumpet", clock: "real" }); return [{ hush: true }, help("New band member. Type your name.")];
+    case "newmi": p.mi = value; return [{ hush: true }, { after: "E~inst~" + value }]; case "newji": p.ji = value; return [{ hush: true }, { after: "E~inst~" + value }]; case "newclock": p.clock = value; return [];
+    case "create": {
+      var nm = String(values.name || "").trim().slice(0, 30), bad = !nm ? "Please type your name first." : Object.keys(G.store.players).some(function (k) { return G.store.players[k].name.toLowerCase() === nm.toLowerCase(); }) ? "There is already somebody with that name. Choose another." : ""; if (bad) { p.note = bad; G.pv++; return locked(bad); }
+      var np = newPlayer(nm, String(values.pin || "").trim(), p.mi, p.ji); np.clock = p.clock === "pace" ? "pace" : "real"; np.mon = mondayOf(now(G)); G.store.players[np.id] = np; G.P = np; G.store.current = np.id; dirty(G); return home(G, "Welcome, " + nm + "!").filter(function (e) { return !e.say; }).concat([snd("bell", 0, 0.6)], hello(G)); }
+    case "removeplayers": go(G, "remove"); return [help("Remove a player.")]; case "askremove": go(G, "askremove", { who: arg }); return [help("Are you sure? This cannot be undone.")];
+    case "doremove": y = G.store.players[p.who]; if (y && y.pin && hash(y.id + String(values.pin || "").trim()) !== y.pin) { go(G, "askremove", { who: y.id, note: "That PIN is not right." }); return locked("That PIN is not right."); } if (y) { delete G.store.players[y.id]; if (G.store.current === y.id) G.store.current = null; } G.dirty = true; return signin(G, y ? y.name + " was removed." : "");
+    case "quit": G.dirty = true; return [{ away: reminders(G) }, { quit: true }];
+    case "help": go(G, "help"); return [{ hush: true }, help("Help. Escape goes back.")]; case "sounds": go(G, "sounds"); return [{ hush: true }, help("What the sounds mean.")]; case "hear": return [snd(arg)];
+    case "settings": go(G, "settings"); return [{ hush: true }, help("Settings. Changes are saved by themselves.")];
+    case "level": if (LEVELS[value]) S.level = value; G.dirty = true; return []; case "length": if (LENGTHS[value]) S.length = value; G.dirty = true; return [];
+    case "set": if (typeof S[arg] === "boolean") S[arg] = !!value; G.dirty = true; if (arg === "remind") return [{ away: reminders(G) }]; return (arg === "speech" || arg === "voicesOn") && !value ? [{ hush: true }] : arg === "voicesOn" ? [say("Welcome to Dr. Beat.")] : arg === "ambience" ? [amb(value ? "amb_band" : null)] : arg === "sounds" && !value ? [{ track: null }] : [];
+    case "setn": S[arg] = +value; G.dirty = true; return arg === "volume" ? [snd("charge")] : arg === "voiceRate" ? [{ hush: true }, say("This is how fast I talk now.")] : arg === "ambVolume" ? [amb("amb_band")] : [];
+    case "voicekind": S.voiceKind = value; G.dirty = true; return [{ hush: true }, say("This is how I sound now.", "drbeat")]; case "voice": S.voices[arg] = value; G.dirty = true; return [{ hush: true }, say("Hello. This is my voice. One, two, ready, go.", arg)]; case "phonevoice": S.phoneVoices[arg] = value; G.dirty = true; return [{ hush: true }, say("Hello. This is my voice. One, two, ready, go.", arg)];
+    case "k": return G.live ? liveKey(G, arg) : [];
+  }
+  if (!P) return cmd === "lag" ? locked("Sign in first. Then the timing check is in the settings and in the practice room.") : signin(G);
+  switch (cmd) {
+    case "home": return home(G); case "save": dirty(G); return [snd("good"), help("Saved. " + P.name + ", your progress is safe.")];
+    case "clock": P.clock = value === "pace" ? "pace" : "real"; if (P.clock === "real" && P.mon < mondayOf(now(G)) && !Object.keys(P.done).length) P.mon = mondayOf(now(G)); dirty(G); return S.remind ? [{ away: reminders(G) }] : [];
+    case "week": go(G, "week"); return [{ hush: true }, say("Week " + (P.week + 1) + ": " + D.WEEKS[P.week].name + ". " + Object.keys(P.done).length + " of " + events(P).length + " done.")];
+    case "event": return beginEvent(G, arg); case "resume": return P.run ? sessionPage(G, "Back to " + low(P.run.title) + ".", []) : home(G); case "sessionback": return P.run ? sessionPage(G, "", []) : home(G); case "step": return p.id === "session" ? step(G) : [];
+    case "fitting": { var ev = tally(G, "fit", 1); P.jug = 0; go(G, "result", { title: "Your uniform and your instrument", ok: true, missed: 0, back: "home", next: B("F. Fill your water jug", "fill", "f", true), lines: ["The uniform room smells of mothballs and old victories. A band parent measures your arms, your waist and your head. Uniform number " + (100 + hash(P.id) % 800) + " is yours.", "Dr. Beat opens the instrument room, and gives you your " + M.INST[P.mi].name.toLowerCase() + ". It has a small dent. He says: that dent has been to state four times.", "Jamie hands you an empty water jug, and says: this is the most important thing you own now. Fill it."], news: takeNews(G) }); return [{ hush: true }, snd("w_cloth")].concat([say(G.page.lines[0]), say("It has a small dent, that " + M.INST[P.mi].name.toLowerCase() + ". That dent has been to state four times.", "drbeat"), { after: "E~inst~" + P.mi }, say("And this empty jug is the most important thing you own now. Come on, let's fill it.", "jamie")], ev); }
+    case "drink": { if (P.jug < 5) return [snd("dry"), help("The jug is empty. Fill it with F.")]; if (P.water > 97) return [help("You are full. Any more, and you slosh when you march.")]; var sip = P.have.jug ? 10 : 20; P.jug = Math.max(0, P.jug - sip); P.water = clamp(P.water + 28, 0, 100); dirty(G); G.pv++; return [snd("gulp"), help(body(P))].concat(tally(G, "drink", 1)); }
+    case "fill": return startLive(G, { k: "fill", name: "Fill the water jug" }, { run: p.id === "session", back: "locker" }); case "rest": return P.run ? (P.energy > 90 ? [help("You are not tired.")] : startLive(G, { k: "rest", name: "In the shade" }, { run: true })) : []; case "where": return [{ hush: true }, help(P.run ? P.run.title + ". Part " + (P.run.i + 1) + " of " + P.run.steps.length + (P.run.s.length ? ", " + pct(mean(P.run.s)) + " so far" : "") + ". " + body(P) : body(P))];
+    case "wear": return wear(G, arg); case "take": if (p.id === "pack") { if (value) p.got[arg] = 1; else delete p.got[arg]; } return [snd(value ? "w_cloth" : "click", 0, 0.5)]; case "packed": return packed(G); case "hang": return hang(G, false);
+    case "goals": go(G, "goals"); return [{ hush: true }, say("Today's goals: " + goalsLine(P) + ".")]; case "practice": go(G, "practice"); return [{ hush: true }, { track: null }, amb("amb_band", 0.3), say("The practice room." + (P.assign ? " Your assignment: " + P.assign.name + "." : ""))];
+    case "skill": { var s = skills(P).filter(function (x) { return x[0] === arg; })[0]; return s ? startLive(G, s[2], { again: a, back: "practice" }) : []; } case "assign": return P.assign ? startLive(G, P.assign.d, { assign: true, back: "practice" }) : act(G, "practice");
+    case "song": go(G, "song", { song: arg }); return [{ hush: true }, { track: null }, say(M.song(arg).name + ".")]; case "listen": return startLive(G, { k: "listen", song: arg, name: "Listen: " + M.song(arg).name }, { back: "song:" + arg });
+    case "learnsong": { var q = arg.split(":"); return startLive(G, play(q[0], { learn: 1, part: +q[1] }), { again: a, back: "song:" + q[0] }); } case "playsong": return startLive(G, play(arg, {}), { again: a, back: "song:" + arg }); case "marchsong": return startLive(G, march(arg, 64), { again: a, back: "song:" + arg }); case "drillsong": return startLive(G, drill(arg, 1), { again: a, back: "song:" + arg });
+    case "lag": return startLive(G, { k: "lag", name: "Timing check" }, { back: p.id === "practice" ? "practice" : "settings" });
+    case "courses": go(G, "courses"); return [{ hush: true }, say("Courses.")]; case "unit": go(G, "unit", { unit: arg }); return [{ hush: true }, say(C.BY[arg].name + ".", C.BY[arg].who)]; case "learn": return openLesson(G, arg, 0);
+    case "nextlesson": { if (p.id !== "lesson") return []; var t1 = tally(G, "lesson", 1); return openLesson(G, p.unit, p.step + 1, p.ev).concat(t1); } case "before": return p.id === "lesson" && p.step ? openLesson(G, p.unit, p.step - 1, p.ev) : [];
+    case "quiz": { var u = C.BY[arg], e = p.id === "lesson" ? p.ev : null, t2 = []; if (p.id === "lesson") { t2 = tally(G, "lesson", 1); P.read[arg] = 1; } return startQuiz(G, { title: u.name + ", quiz", who: u.who, unit: arg, ev: e, back: e ? "home" : "unit:" + arg, items: rng.shuffle(u.quiz).map(function (x) { return ask(x, u.name); }) }, "Quiz time. " + u.quiz.length + " questions.").concat(t2); }
+    case "resumequiz": if (!P.quiz) return home(G); go(G, "quiz"); return [{ hush: true }].concat(readQ(G)); case "answer": return p.id === "quiz" && P.quiz ? answer(G, +arg) : []; case "again": return [{ hush: true }].concat(p.id === "lesson" ? readLesson(G) : p.id === "quiz" ? readQ(G) : []);
+    case "leave": { var bk = P.quiz ? P.quiz.back : "home"; if (P.quiz && !P.quiz.ev) P.quiz = null; dirty(G); return act(G, bk); } case "review": G.page2 = p; go(G, "review"); return [{ hush: true }, say((G.missed || []).map(function (m) { return m.q + " The answer: " + dot(m.a); }).join(" "))]; case "unreview": G.page = G.page2 || { id: "home" }; G.pv++; return [{ hush: true }];
+    case "locker": go(G, "locker"); return [{ hush: true }, snd("door", 0, 0.5), say("Your locker. " + body(P))]; case "booth": go(G, "booth"); return [{ hush: true }, say("The band booth. You have " + count(P.points, "point") + ".")];
+    case "buy": { var it = D.STORE.filter(function (x) { return x[0] === arg; })[0]; p.note = P.have[arg] ? "You already have that." : P.points < it[2] ? "You need " + (it[2] - P.points) + " more points." : ""; G.pv++; if (p.note) return locked(p.note); P.points -= it[2]; P.have[arg] = 1; dirty(G); p.note = "You bought " + low(it[1]) + "."; return [snd("badge"), help(p.note)]; }
+    case "mi": if (M.INST[value] && M.INST[value].march) P.mi = value; dirty(G); return [{ after: "E~inst~" + P.mi }]; case "ji": if (M.INST[value] && M.INST[value].jazz) P.ji = value; dirty(G); return [{ after: "E~inst~" + P.ji }];
+    case "record": go(G, "record"); return [{ hush: true }, say("Your record.")]; case "badges": go(G, "badges"); return [{ hush: true }, say("You have " + count(Object.keys(P.badges).length, "achievement") + ".")]; case "jamie": return [{ hush: true }, say(rng.pick(D.SAY.jamie), "jamie")];
+  }
+  return [];
+}
+function key(G, k) {
+  var S = G.S, v, i;
+  if (k === "f1") { if (G.live) return liveKey(G, "r"); return act(G, "help"); } if (k === "f2") { S.speech = !S.speech; G.dirty = true; return [{ say: S.speech ? "App voice on." : "App voice off.", who: "help", urgent: true, force: true }]; }
+  if (k === "f3") { S.sounds = !S.sounds; G.dirty = true; return [help(S.sounds ? "Sounds on." : "Sounds off.")].concat(S.sounds ? [] : [{ track: null }]); } if (k === "f4") { S.ambience = !S.ambience; G.dirty = true; return [help(S.ambience ? "Background sounds on." : "Background sounds off."), amb(S.ambience ? "amb_band" : null)]; }
+  if (G.live) return liveKey(G, k); v = view2(G); if (k === "escape") return v.back ? act(G, v.back) : null; for (i = 0; i < v.items.length; i++) if (v.items[i].t === "button" && v.items[i].key === k) return act(G, v.items[i].act); return null;
+}
+// For the tests: the key that a perfect player would press now, or null.
+function autoKey(G) {
+  var L = G.live, t, x; if (!L) return null; if (L.phase === "intro") return null; t = heardAt(G, L);
+  if (L.k === "fill") return L.lvl > 0.94 ? "space" : null; if (L.k === "rest" || L.k === "listen") return null; if (L.k === "tune") return Math.abs(L.c) < 3 ? "space" : L.c > 0 ? "down" : "up"; if (L.k === "react") return L.wait || L.i < 0 ? null : L.q[L.i][0];
+  if (L.k === "drill") { if (L.free) return L.mv[L.i]; x = L.i < L.n && !L.got ? (L.plan.count + L.i * 8) * L.plan.beat : 1e9; return t >= x ? L.mv[L.i] : null; }
+  if (L.k === "improv") { var b = L.bt / L.plan.beat - L.plan.count, bar = Math.floor(b / 4), h = Math.floor(b); if (b < 0 || bar % 3 === 2 || L.autoAt === h) return null; L.autoAt = h; return String(1 + [0, 1, 2, 4, 2, 1, 0, 0][h % 8]); }
+  x = L.notes[L.i]; if (L.free) return x.key; for (var i = L.i; i < L.n && L.notes[i].t <= (L.k === "lag" ? L.bt : t); i++) if (!L.notes[i].got) return L.notes[i].key; return null;
+}
+// ---- The picture: what draw.js shows. Everything in it is also spoken. ----------------------------------------------------------------
+function scene(G, v) {
+  var P = G.P, p = G.page, L = G.live, r = P && P.run, s = { place: "room", ins: P ? P.mi : "trumpet", rank: P ? yearOf(P) : 1, uniform: false, who: "" };
+  if (p.id === "session" || p.id === "dress" || p.id === "pack" || L) { if (r) { s.place = r.out ? (/game|contest/.test(r.type) ? "stadium" : "field") : /gig|festival/.test(r.type) ? "stage" : "room"; s.uniform = !!P.worn && r.out; } s.water = P ? P.water : 100; s.energy = P ? P.energy : 100; s.jug = P ? P.jug : 0; s.body = true; }
+  if (/lesson|quiz|unit/.test(p.id)) { s.place = "class"; s.who = p.id === "quiz" ? P.quiz.who : C.BY[p.unit].who; if (p.id === "quiz") s.bar = P.quiz.i / P.quiz.items.length; } if (p.id === "party") { s.place = "stage"; s.uniform = true; } if (p.id === "dress") s.on = p.on; if (!L) return /signin|home|session|dress|lesson|quiz|unit|party|result|week/.test(p.id) ? s : null;
+  if (!r && /beat|drill/.test(L.k)) s.place = "field"; if (isJazz(L.d) || L.k === "improv") s.ins = P.ji; s.live = { k: L.k, last: L.last || "", intro: L.phase === "intro", hits: L.hits !== undefined ? L.hits : L.good !== undefined ? L.good : L.i, n: L.n || 0 }; var V = s.live, t = L.bt - G.S.lag;
+  if (L.notes && !L.free) { V.t = t; V.notes = L.notes.filter(function (x) { return x.t > t - 0.6 && x.t < t + 3; }).map(function (x) { return [x.t - t, x.m || 0, !!x.got, x.key]; }); } if (L.plan) { V.beat = L.bt / L.plan.beat; V.turn = L.turn || ""; }
+  if (L.k === "drill") { V.now = L.mv[Math.min(L.i, L.n - 1)]; V.next = L.mv[L.i + 1] || ""; } if (L.k === "tune") V.c = L.c; if (L.k === "fill") V.lvl = L.lvl; if (L.k === "improv") V.at = L.at; return s;
+}
+return { VERSION: VERSION, NAME: NAME, ROLES: D.ROLES, PIPER_VOICES: D.PIPER_VOICES, newGame: newGame, start: start, view: view, act: act, key: key, tick: tick, autoKey: autoKey, events: events, state: state, nextStep: nextStep, rank: rank, reminders: reminders, program: program, moves: moves, instr: instr, mondayOf: mondayOf };
+})();
+if (typeof module !== "undefined") module.exports = DB;
